@@ -1,0 +1,303 @@
+WAE Mesh — Complete Android App Project Plan
+
+1. Project Overview
+
+I want to build an Android messaging application called WAE Mesh.
+
+The foundation must be the actual open-source Element X Android project:
+
+https://github.com/element-hq/element-x-android
+
+Do not recreate Element X from scratch. Do not build a fake messaging interface or a demonstration app. Work from the real source code.
+
+The goal is to make a private, simple, privacy-focused messaging app while preserving the original Element X interface and its existing messaging technology.
+
+2. Repository Access — First Task
+
+First, try to retrieve or import the public GitHub repository directly.
+
+Then inspect:
+
+- Project structure and architecture.
+- Kotlin and Jetpack Compose implementation.
+- Matrix Rust SDK integration.
+- Existing database and encryption architecture.
+- Authentication and account registration.
+- Message synchronization and notifications.
+- Existing privacy and telemetry behavior.
+- Build system, Gradle configuration and dependencies.
+- Existing tests and APK build process.
+
+Important: Do not modify any files before completing the inspection and reporting what you found.
+
+If you cannot access or import the repository, explain exactly what is missing. Do not pretend you have downloaded or modified it.
+
+3. Main Development Rules
+
+- Preserve the original Element X UI as much as possible.
+- Keep the existing navigation, animations, message bubbles, chat screens, components and interaction behavior.
+- Do not redesign the interface unnecessarily.
+- Only make the changes required for WAE Mesh branding, privacy, security and removal of unnecessary user-facing features.
+- Reuse existing working implementations wherever possible.
+- Do not replace the Matrix Rust SDK with a custom messaging system.
+- Do not invent a new encryption protocol.
+- Do not break existing functionality to simplify the project.
+- Make changes in small, testable stages.
+- Explain important changes and identify files modified.
+- Never claim a feature works unless it has been implemented and tested.
+
+4. App Identity and Branding
+
+App name: WAE Mesh
+
+Platform: Native Android.
+
+Create a distinct app identity:
+
+- App display name: WAE Mesh.
+- Application ID: "com.waemesh.messenger", if available and compatible.
+- Create a new app icon and splash screen.
+- Replace Element X branding in appropriate user-facing locations.
+- Preserve required copyright notices, license information and third-party attributions.
+- Do not suggest that WAE Mesh is an official Element product.
+
+Keep the original Element X visual design and UI structure.
+
+5. Private Messaging
+
+WAE Mesh is a private messaging application, not a social network.
+
+Use the existing Matrix implementation and Matrix Rust SDK.
+
+Retain working support for:
+
+- Private one-to-one conversations.
+- Private group conversations.
+- End-to-end encrypted messaging.
+- Text messages.
+- Image and file sharing.
+- Voice messages, if supported by the existing implementation.
+- Message synchronization and history.
+- Message delivery and read status, where supported.
+- Typing indicators, where supported.
+- Notifications.
+- Existing encryption verification and device management.
+
+Do not build a new messaging backend.
+
+Initially, use an existing public Matrix homeserver. I do not have a budget to host or maintain my own server.
+
+Inspect the homeserver requirements and choose a compatible configuration that does not require me to operate infrastructure.
+
+Do not assume every public homeserver permits registration without verification.
+
+6. Username-Only Account Identity
+
+The user-facing account registration should use a username.
+
+Requirements:
+
+- No mandatory phone number.
+- No mandatory email address.
+- No real-name requirement.
+- Username should be permanent.
+- Users must not be able to change their username after registration.
+- Provide username availability checks where technically possible.
+- Explain the difference between the WAE Mesh username and the underlying Matrix user ID.
+- Use a homeserver that permits the intended registration flow.
+
+Do not falsely promise that an account can be recovered without credentials or recovery information.
+
+Inspect Matrix authentication and registration limitations before implementation.
+
+7. Privacy — Zero-Collection Goal
+
+WAE Mesh should collect no unnecessary user data.
+
+Privacy requirements:
+
+- No advertisements.
+- No third-party advertising trackers.
+- No analytics or behavioral profiling.
+- No unnecessary telemetry.
+- No contact harvesting.
+- No location collection.
+- No unnecessary permissions.
+- No selling or sharing user data for advertising.
+- No unnecessary cloud backups.
+- No unnecessary background data collection.
+
+Inspect the existing Element X source and dependencies for analytics, telemetry, crash reporting and other data collection.
+
+Remove or disable unnecessary collection where legally and technically possible.
+
+Do not break essential security, synchronization, encryption or diagnostic functionality without explaining the consequences.
+
+Important privacy limitation: Do not claim absolute anonymity or zero metadata exposure. Matrix homeservers, push notification services, network providers and other infrastructure may process IP addresses, account identifiers, connection information and encrypted event metadata. Explain what data may still be visible to infrastructure providers.
+
+8. Remove Unnecessary Social Features
+
+WAE Mesh is not intended to be a public social platform.
+
+Hide or remove unnecessary user-facing features such as:
+
+- Public room discovery.
+- Public community directories.
+- Public social feeds.
+- Recommendations.
+- Promotional content.
+- Unnecessary discovery or browsing features.
+
+Keep the private chat experience simple.
+
+Do not remove underlying Matrix SDK features required for private rooms, encryption, synchronization, authentication or device management.
+
+9. Local App Password Protection
+
+I want a password-protected application.
+
+Requirements:
+
+- On first launch, ask the user to create a password.
+- Ask the user to confirm the password.
+- Require the password when opening the app.
+- Automatically lock the app when it goes into the background.
+- Lock when the screen turns off.
+- Prevent sensitive app content from appearing in recent-app screenshots.
+- Do not store the password in plaintext.
+- Do not hardcode passwords or secret credentials.
+- Do not include backdoors.
+
+Inspect the existing Element X database and storage architecture before changing anything.
+
+Use a secure design compatible with the existing architecture.
+
+Where appropriate, use:
+
+- Argon2id for password-based key derivation.
+- A unique random salt.
+- AES-256-GCM for protecting a randomly generated database encryption key.
+- Android Keystore for appropriate device-bound key protection.
+
+Do not assume the existing Matrix Rust SDK database can safely be replaced or encrypted by simply adding a new SQLite layer.
+
+Do not alter Matrix end-to-end encryption.
+
+The local app password and the Matrix account identity must remain separate.
+
+Fingerprint unlocking may be an optional future convenience, but password unlocking is the required initial method.
+
+Explain password recovery limitations clearly. If the password and any recovery key are lost, locally protected data may become unrecoverable.
+
+10. Notifications
+
+Keep messaging notifications functional.
+
+Provide privacy-conscious notification settings:
+
+- Allow users to hide message content.
+- Allow users to hide sender or conversation details where possible.
+- Avoid exposing sensitive message previews on the lock screen.
+
+Explain that push notification infrastructure may still receive limited metadata.
+
+11. Future Feature — Offline Mesh Communication
+
+A future version may support local offline communication using technologies such as:
+
+- Bluetooth.
+- Wi-Fi Direct.
+- Nearby peer-to-peer connections.
+- Local device-to-device relaying.
+
+This is a separate future development project.
+
+Do not implement this feature in the initial release.
+
+Do not claim that Matrix or Element X automatically supports offline mesh networking.
+
+For now, focus on a reliable private Matrix messaging application.
+
+12. Licensing and Legal Requirements
+
+Inspect the Element X license and all relevant third-party licenses.
+
+Follow the applicable AGPL-3.0-or-later or commercial licensing requirements.
+
+Preserve copyright notices, attribution and required license information.
+
+If distributing modified versions, explain the source-sharing and other obligations that apply.
+
+Do not remove required license notices.
+
+13. Development and Testing
+
+Develop in phases.
+
+Phase 1 — Repository Inspection
+
+Retrieve and inspect the actual repository. Report whether the environment can access, modify and build the complete project.
+
+Phase 2 — WAE Mesh Branding
+
+Change the app name, application identity, icon and splash screen without redesigning the original UI.
+
+Phase 3 — Private Messaging
+
+Configure the existing Matrix implementation for private messaging using a compatible public homeserver.
+
+Phase 4 — Privacy Cleanup
+
+Inspect and remove unnecessary analytics, tracking, telemetry and social discovery features without breaking essential functionality.
+
+Phase 5 — Password Protection
+
+Implement secure local app locking after understanding the existing storage architecture.
+
+Phase 6 — Security Review
+
+Review authentication, encryption, database protection, permissions, notifications, logging and data collection.
+
+Phase 7 — Build and Test
+
+Build a working Android debug APK.
+
+Test on a real Android device.
+
+Fix build errors and test the important messaging and security flows before claiming the project is complete.
+
+Provide a signed release APK only when the build and signing process is properly configured.
+
+14. Budget and Development Constraints
+
+I have no budget for paid infrastructure or unnecessary services.
+
+Prefer:
+
+- Open-source software.
+- Existing free services.
+- Existing Element X implementations.
+- Free development and testing tools.
+
+Do not introduce paid APIs, paid hosting or paid third-party services without asking me first.
+
+Do not assume I have a computer or a particular development environment. Explain what the current environment can actually do and what additional tools would be required.
+
+15. Required First Response
+
+Before making any changes, report:
+
+1. Can you access the public Element X GitHub repository?
+2. Can you import and inspect its complete source code?
+3. Can you modify the actual Kotlin and Jetpack Compose files?
+4. Can you work with the Matrix Rust SDK and its build dependencies?
+5. Can you build the complete Android project and produce an APK in this environment?
+6. Which parts of the WAE Mesh plan are technically feasible?
+7. Which parts need external tools, a computer, a homeserver or additional setup?
+8. What are the main technical risks and limitations?
+
+Do not start creating a replacement app.
+
+Do not modify the repository until you have completed this report and I approve the next step.
+
+Final objective: Build WAE Mesh as a real, working, privacy-focused Android messaging application based on the actual Element X Android source code, preserving its original UI and messaging technology while implementing the specific changes described above.
