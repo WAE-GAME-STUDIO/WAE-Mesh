@@ -1,0 +1,134 @@
+# Copyright (c) 2026 WAE Mesh Contributors.
+#
+# SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Element-Commercial.
+
+name: WAE Mesh APK Build
+
+on:
+  workflow_dispatch:
+    inputs:
+      flavor:
+        description: Which APK flavor to build
+        required: true
+        default: both
+        type: choice
+        options:
+          - both
+          - fdroid
+          - gplay
+  push:
+    branches:
+      - "main"
+      - "develop"
+      - "master"
+      - "wae-mesh/**"
+
+permissions:
+  contents: read
+
+env:
+  ELEMENT_X_REPO: https://github.com/element-hq/element-x-android.git
+  ELEMENT_X_COMMIT: f5c4cf9245f0a0ad7071a3057ec65f7504e4b2eb
+  GRADLE_OPTS: -Dorg.gradle.jvmargs=-Xmx8g -XX:MaxMetaspaceSize=512m -Dfile.encoding=UTF-8 -XX:+HeapDumpOnOutOfMemoryError -XX:+UseG1GC -Dkotlin.daemon.jvm.options=-Xmx4g
+
+jobs:
+  build-waemesh-elementx:
+    name: Build WAE Mesh Element X (${{ matrix.flavor }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - flavor: fdroid
+            task: ":app:assembleFdroidDebug"
+          - flavor: gplay
+            task: ":app:assembleGplayDebug"
+    steps:
+      - name: Check requested flavor
+        id: filter
+        shell: bash
+        run: |
+          SELECTED="${{ github.event.inputs.flavor || 'both' }}"
+          if [[ "$SELECTED" == "both" || "$SELECTED" == "${{ matrix.flavor }}" ]]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout WAE Mesh configuration repo
+        if: steps.filter.outputs.run == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: waemesh-bundle
+          persist-credentials: false
+
+      - name: Prepare Element X Android source at pinned commit
+        if: steps.filter.outputs.run == 'true'
+        id: source
+        shell: bash
+        run: |
+          if [[ -f "waemesh-bundle/.github/actions/setup-build/action.yml" ]] && grep -q 'create("fdroid")' waemesh-bundle/app/build.gradle.kts 2>/dev/null; then
+            echo "Using repository directly as Element X fork."
+            mv waemesh-bundle element-x
+          else
+            echo "Cloning element-hq/element-x-android@${ELEMENT_X_COMMIT}..."
+            git init element-x
+            git -C element-x remote add origin "${ELEMENT_X_REPO}"
+            git -C element-x fetch --depth 1 origin "${ELEMENT_X_COMMIT}"
+            git -C element-x checkout --detach FETCH_HEAD
+            if [[ -f "waemesh-bundle/wae-mesh-elementx/apply_waemesh.py" ]]; then
+              python3 waemesh-bundle/wae-mesh-elementx/apply_waemesh.py element-x
+            else
+              echo "::error::wae-mesh-elementx/apply_waemesh.py not found in repository!"
+              exit 1
+            fi
+          fi
+
+      - name: Free disk space on runner
+        if: steps.filter.outputs.run == 'true'
+        uses: endersonmenezes/free-disk-space@4516616667e257a13e9a7738695253958f4bb4c6 # v4.1.1
+        with:
+          remove_tool_cache: false
+          remove_android: false
+          remove_swap: false
+          remove_folders: "/usr/share/az* /usr/local/lib/node_modules /usr/local/share/chromium /usr/local/share/powershell /usr/local/aws-cli /usr/local/aws-sam-cli /opt/pipx /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/cabal /home/runner/.ghcup /home/runner/.cabal"
+
+      - name: Set up JDK 21
+        if: steps.filter.outputs.run == 'true'
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Set up Gradle
+        if: steps.filter.outputs.run == 'true'
+        uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
+
+      - name: Run Python ephemeral relay tests
+        if: steps.filter.outputs.run == 'true' && matrix.flavor == 'fdroid'
+        run: |
+          if [[ -d "element-x/server/ephemeral-queue-relay/tests" ]]; then
+            python3 -m unittest discover -s element-x/server/ephemeral-queue-relay/tests -v
+          fi
+
+      - name: Run privacy regression & ephemeral-queue unit tests
+        if: steps.filter.outputs.run == 'true' && matrix.flavor == 'fdroid'
+        working-directory: element-x
+        run: ./gradlew :services:analytics:noop:testDebugUnitTest :libraries:ephemeral-queue:testDebugUnitTest --stacktrace
+
+      - name: Build WAE Mesh debug APK (${{ matrix.flavor }})
+        if: steps.filter.outputs.run == 'true'
+        working-directory: element-x
+        run: ./gradlew ${{ matrix.task }} --stacktrace
+
+      - name: Upload debug APK artifacts
+        if: steps.filter.outputs.run == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: wae-mesh-${{ matrix.flavor }}-debug
+          path: |
+            element-x/app/build/outputs/apk/${{ matrix.flavor }}/debug/*-universal-debug.apk
+            element-x/app/build/outputs/apk/${{ matrix.flavor }}/debug/*-arm64-v8a-debug.apk
+          if-no-files-found: error
+          retention-days: 30
