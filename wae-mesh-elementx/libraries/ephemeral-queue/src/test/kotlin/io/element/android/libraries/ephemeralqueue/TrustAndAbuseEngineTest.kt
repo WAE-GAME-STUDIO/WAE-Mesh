@@ -28,9 +28,9 @@ class TrustAndAbuseEngineTest {
             maxAttemptsPerHost = maxAttempts,
         )
         val noOpCipher = object : MessageCipher {
-            override fun encrypt(recipientUsername: String, recipientDeviceId: String, plaintext: ByteArray): EncryptedPayload =
+            override suspend fun encrypt(recipientUsername: String, recipientDeviceId: String, plaintext: ByteArray): EncryptedPayload =
                 error("not used in safety API test")
-            override fun decrypt(envelope: QueuedEnvelope, ciphertext: ByteArray, nonce: ByteArray, ephPubKey: ByteArray): ByteArray =
+            override suspend fun decrypt(envelope: QueuedEnvelope, ciphertext: ByteArray, nonce: ByteArray, ephPubKey: ByteArray): ByteArray =
                 error("not used in safety API test")
         }
         val noOpSink = object : DurableLocalMessageSink {
