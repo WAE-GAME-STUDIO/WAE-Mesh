@@ -56,7 +56,7 @@ data class EphemeralQueueConfig(
     val username: String,
     val deviceId: String,
     val deviceAuthToken: String,
-    val ackKey: String,
+    val ed25519AckPrivateKey: ByteArray,
     val enforceHttps: Boolean = true,
     val defaultTtlSeconds: Int = 7 * 24 * 3600,
     val fetchLimit: Int = 50,
@@ -68,7 +68,7 @@ data class EphemeralQueueConfig(
         require(relayBaseUrls.isNotEmpty()) { "At least one relay base URL is required" }
         require(username.isNotBlank() && deviceId.isNotBlank()) { "username and deviceId must not be blank" }
         require(deviceAuthToken.length >= 16) { "deviceAuthToken must be at least 16 characters" }
-        require(ackKey.length >= 16) { "ackKey must be at least 16 characters" }
+        require(ed25519AckPrivateKey.size == 32) { "ed25519AckPrivateKey must be 32 bytes" }
         if (enforceHttps) {
             relayBaseUrls.forEach { url ->
                 require(url.trim().startsWith("https://", ignoreCase = true)) {

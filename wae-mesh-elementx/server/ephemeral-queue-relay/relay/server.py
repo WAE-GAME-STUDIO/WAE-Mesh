@@ -8,13 +8,19 @@ import hmac
 import json
 import ssl
 import threading
+import time
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
 from .config import RelayConfig
 from .replication import RelayReplicator
-from .security import EphemeralChallengeStore, SlidingWindowRateLimiter
+from .security import (
+    EphemeralChallengeStore,
+    EphemeralNonceCache,
+    SlidingWindowRateLimiter,
+    verify_replica_request,
+)
 from .store import AuthError, QueueError, SqliteWalQueueStore
 
 FORBIDDEN_PLAINTEXT_KEYS = frozenset({"body", "text", "message", "plaintext", "content", "subject", "html", "formatted_body"})
@@ -30,10 +36,18 @@ class RelayApp:
             max_payload_bytes=config.max_payload_bytes,
             tombstone_ttl_seconds=config.tombstone_ttl_seconds,
         )
-        self.replicator = RelayReplicator(config.replica_urls, timeout_seconds=config.replica_timeout_seconds)
+        self.replicator = RelayReplicator(
+            config.replica_urls,
+            replica_secret=config.replica_secret,
+            timeout_seconds=config.replica_timeout_seconds,
+            allow_insecure_http=config.allow_insecure_replica_http,
+        )
         self.challenges = EphemeralChallengeStore(config.pow_challenge_ttl_seconds)
+        self.replica_nonces = EphemeralNonceCache(config.replica_max_skew_seconds * 2)
         self.global_limiter = SlidingWindowRateLimiter(config.rate_limit_requests_per_min)
         self.register_limiter = SlidingWindowRateLimiter(config.register_rate_limit_per_min)
+        self.id_check_limiter = SlidingWindowRateLimiter(config.identity_check_rate_limit_per_min)
+        self.recovery_limiter = SlidingWindowRateLimiter(config.recovery_rate_limit_per_min)
         self._stop_event = threading.Event()
         self._sweeper_thread: threading.Thread | None = None
 
@@ -76,7 +90,7 @@ def make_handler(app: RelayApp) -> type[BaseHTTPRequestHandler]:
             self.end_headers()
             self.wfile.write(data)
 
-        def _read_json(self) -> dict[str, Any]:
+        def _read_body_and_json(self) -> tuple[bytes, dict[str, Any]]:
             raw_len = self.headers.get("Content-Length", "0")
             try:
                 length = int(raw_len)
@@ -91,7 +105,7 @@ def make_handler(app: RelayApp) -> type[BaseHTTPRequestHandler]:
                 raise QueueError("Invalid JSON body") from exc
             if not isinstance(parsed, dict):
                 raise QueueError("JSON body must be an object")
-            return parsed
+            return raw, parsed
 
         def _drain_optional_body(self) -> None:
             raw_len = self.headers.get("Content-Length", "0")
@@ -102,11 +116,12 @@ def make_handler(app: RelayApp) -> type[BaseHTTPRequestHandler]:
             if 0 < length <= 65536:
                 self.rfile.read(length)
 
-        def _check_rate_limit(self, limiter: SlidingWindowRateLimiter) -> bool:
+        def _check_rate_limit(self, limiter: SlidingWindowRateLimiter, *, drain_body: bool = True) -> bool:
             client_key = self.client_address[0] if self.client_address else "unknown"
             ok, retry_after = limiter.allow(client_key)
             if not ok:
-                self._drain_optional_body()
+                if drain_body:
+                    self._drain_optional_body()
                 self.close_connection = True
                 self._send_json(
                     429,
@@ -115,6 +130,26 @@ def make_handler(app: RelayApp) -> type[BaseHTTPRequestHandler]:
                 )
                 return False
             return True
+
+        def _is_authenticated_replica_hop(self, path: str, raw_body: bytes) -> bool:
+            """A replica header NEVER bypasses auth unless cryptographically signed with replica_secret."""
+            if self.headers.get("X-WAE-Replica") != "1":
+                return False
+            if not app.config.replica_secret or len(app.config.replica_secret) < 16:
+                return False
+            try:
+                ts = int(self.headers.get("X-WAE-Replica-Timestamp-Ms", "0") or 0)
+            except ValueError:
+                return False
+            nonce = self.headers.get("X-WAE-Replica-Nonce", "").strip()
+            sig = self.headers.get("X-WAE-Replica-Signature", "").strip()
+            if ts <= 0 or abs(int(time.time() * 1000) - ts) > app.config.replica_max_skew_seconds * 1000:
+                return False
+            if not verify_replica_request(
+                app.config.replica_secret, sig, method="POST", path=path, timestamp_ms=ts, nonce=nonce, body_bytes=raw_body
+            ):
+                return False
+            return app.replica_nonces.check_and_record(nonce)
 
         def _bearer(self) -> str:
             auth = self.headers.get("Authorization", "")
@@ -133,6 +168,14 @@ def make_handler(app: RelayApp) -> type[BaseHTTPRequestHandler]:
                 raise AuthError("Invalid device credentials")
             return token
 
+        def _require_pow(self, body: dict[str, Any], is_replica_hop: bool) -> None:
+            if is_replica_hop or app.config.pow_difficulty_bits <= 0:
+                return
+            chal = str(body.get("pow_challenge", "")).strip()
+            pnonce = str(body.get("pow_nonce", "")).strip()
+            if not app.challenges.consume_and_verify(chal, pnonce, app.config.pow_difficulty_bits):
+                raise AuthError("Valid proof-of-work challenge solution required", status_code=403)
+
         def do_GET(self) -> None:
             try:
                 if not self._check_rate_limit(app.global_limiter):
@@ -142,9 +185,10 @@ def make_handler(app: RelayApp) -> type[BaseHTTPRequestHandler]:
                     health = app.store.health_stats()
                     health["status"] = "ok"
                     health["tls_enabled"] = bool(app.config.tls_cert_path and app.config.tls_key_path)
-                    health["signed_ack_required"] = app.config.require_signed_ack
+                    health["signed_ack_required"] = True
                     health["pow_difficulty_bits"] = app.config.pow_difficulty_bits
                     health["replication_enabled"] = app.replicator.enabled
+                    health["replica_auth_enabled"] = len(app.config.replica_secret) >= 16
                     health["replicas"] = app.replicator.health()
                     self._send_json(200, health)
                     return
@@ -152,6 +196,19 @@ def make_handler(app: RelayApp) -> type[BaseHTTPRequestHandler]:
                 if parsed.path == "/v1/auth/challenge":
                     chal, exp = app.challenges.issue()
                     self._send_json(200, {"challenge": chal, "expires_at_ms": exp, "difficulty_bits": app.config.pow_difficulty_bits})
+                    return
+
+                if parsed.path == "/v1/identities/check":
+                    if not self._check_rate_limit(app.id_check_limiter):
+                        return
+                    qs = urllib.parse.parse_qs(parsed.query)
+                    raw_user = (qs.get("username") or [""])[0]
+                    self._send_json(200, app.store.check_username_availability(raw_user))
+                    return
+
+                if parsed.path.startswith("/v1/keys/"):
+                    raw_user = urllib.parse.unquote(parsed.path[len("/v1/keys/"):]).strip("/")
+                    self._send_json(200, app.store.get_public_key_bundle(raw_user))
                     return
 
                 if parsed.path == "/v1/messages":
@@ -183,37 +240,92 @@ def make_handler(app: RelayApp) -> type[BaseHTTPRequestHandler]:
                 if not self._check_rate_limit(app.global_limiter):
                     return
                 parsed = urllib.parse.urlsplit(self.path)
-                is_replica_hop = self.headers.get("X-WAE-Replica") == "1"
+
+                if parsed.path == "/v1/identities/register":
+                    raw_body, body = self._read_body_and_json()
+                    is_replica_hop = self._is_authenticated_replica_hop(parsed.path, raw_body)
+                    if not is_replica_hop and not self._check_rate_limit(app.register_limiter, drain_body=False):
+                        return
+                    self._require_pow(body, is_replica_hop)
+                    res = app.store.register_identity(
+                        raw_username=str(body.get("username", "")),
+                        identity_ed25519_pubkey_b64=str(body.get("identity_ed25519_pubkey_b64", "")).strip(),
+                        recovery_commitment_sha256=str(body.get("recovery_commitment_sha256", "")).strip(),
+                        device_id=str(body.get("device_id", "")).strip(),
+                        auth_token=str(body.get("auth_token", "")).strip(),
+                        x25519_pubkey_b64=str(body.get("x25519_pubkey_b64", "")).strip(),
+                        ed25519_ack_pubkey_b64=str(body.get("ed25519_ack_pubkey_b64", "")).strip(),
+                        device_key_signature_b64=str(body.get("device_key_signature_b64", "")).strip(),
+                    )
+                    res["replica_acks"] = app.replicator.replicate_post(parsed.path, body) if (not is_replica_hop and app.replicator.enabled) else 0
+                    self._send_json(201, res)
+                    return
 
                 if parsed.path == "/v1/devices/register":
-                    if not is_replica_hop and not self._check_rate_limit(app.register_limiter):
+                    raw_body, body = self._read_body_and_json()
+                    is_replica_hop = self._is_authenticated_replica_hop(parsed.path, raw_body)
+                    if not is_replica_hop and not self._check_rate_limit(app.register_limiter, drain_body=False):
                         return
-                    body = self._read_json()
-                    if not is_replica_hop and app.config.pow_difficulty_bits > 0:
-                        chal = str(body.get("pow_challenge", "")).strip()
-                        pnonce = str(body.get("pow_nonce", "")).strip()
-                        if not app.challenges.consume_and_verify(chal, pnonce, app.config.pow_difficulty_bits):
-                            raise AuthError("Valid proof-of-work challenge solution required", status_code=403)
-                    username = str(body.get("username", "")).strip()
-                    device_id = str(body.get("device_id", "")).strip()
-                    auth_token = str(body.get("auth_token", "")).strip()
-                    ack_key = str(body.get("ack_key", "")).strip()
-                    created = app.store.register_device(username, device_id, auth_token, ack_key=ack_key)
-                    replica_acks = 0
-                    if not is_replica_hop and app.replicator.enabled:
-                        replica_acks = app.replicator.replicate_post("/v1/devices/register", body)
-                    self._send_json(201 if created else 200, {"username": username, "device_id": device_id, "created": created, "replica_acks": replica_acks})
+                    self._require_pow(body, is_replica_hop)
+                    res = app.store.register_device(
+                        raw_username=str(body.get("username", "")),
+                        device_id=str(body.get("device_id", "")).strip(),
+                        auth_token=str(body.get("auth_token", "")).strip(),
+                        x25519_pubkey_b64=str(body.get("x25519_pubkey_b64", "")).strip(),
+                        ed25519_ack_pubkey_b64=str(body.get("ed25519_ack_pubkey_b64", "")).strip(),
+                        device_key_signature_b64=str(body.get("device_key_signature_b64", "")).strip(),
+                    )
+                    res["replica_acks"] = app.replicator.replicate_post(parsed.path, body) if (not is_replica_hop and app.replicator.enabled) else 0
+                    self._send_json(201 if res["created"] else 200, res)
+                    return
+
+                if parsed.path == "/v1/devices/revoke":
+                    raw_body, body = self._read_body_and_json()
+                    is_replica_hop = self._is_authenticated_replica_hop(parsed.path, raw_body)
+                    res = app.store.revoke_device(
+                        raw_username=str(body.get("username", "")),
+                        target_device_id=str(body.get("device_id", "")).strip(),
+                        reason=str(body.get("reason", "user_revoked")),
+                        timestamp_ms=int(body.get("timestamp_ms", 0) or 0),
+                        nonce=str(body.get("nonce", "")).strip(),
+                        signature_b64=str(body.get("signature_b64", "")).strip(),
+                        max_skew_seconds=app.config.ack_max_skew_seconds,
+                    )
+                    res["replica_acks"] = app.replicator.replicate_post(parsed.path, body) if (not is_replica_hop and app.replicator.enabled) else 0
+                    self._send_json(200, res)
+                    return
+
+                if parsed.path == "/v1/identities/recover":
+                    raw_body, body = self._read_body_and_json()
+                    is_replica_hop = self._is_authenticated_replica_hop(parsed.path, raw_body)
+                    if not is_replica_hop and not self._check_rate_limit(app.recovery_limiter, drain_body=False):
+                        return
+                    self._require_pow(body, is_replica_hop)
+                    res = app.store.recover_account_with_code(
+                        raw_username=str(body.get("username", "")),
+                        recovery_commitment_sha256=str(body.get("recovery_commitment_sha256", "")).strip(),
+                        new_recovery_commitment_sha256=str(body.get("new_recovery_commitment_sha256", "")).strip(),
+                        new_device_id=str(body.get("new_device_id", "")).strip(),
+                        new_auth_token=str(body.get("new_auth_token", "")).strip(),
+                        new_x25519_pubkey_b64=str(body.get("new_x25519_pubkey_b64", "")).strip(),
+                        new_ed25519_ack_pubkey_b64=str(body.get("new_ed25519_ack_pubkey_b64", "")).strip(),
+                        device_key_signature_b64=str(body.get("device_key_signature_b64", "")).strip(),
+                        revoke_device_ids=body.get("revoke_device_ids") if isinstance(body.get("revoke_device_ids"), list) else [],
+                    )
+                    res["replica_acks"] = app.replicator.replicate_post(parsed.path, body) if (not is_replica_hop and app.replicator.enabled) else 0
+                    self._send_json(200, res)
                     return
 
                 if parsed.path == "/v1/messages":
-                    body = self._read_json()
+                    raw_body, body = self._read_body_and_json()
+                    is_replica_hop = self._is_authenticated_replica_hop(parsed.path, raw_body)
                     forbidden = FORBIDDEN_PLAINTEXT_KEYS.intersection(body.keys())
                     if forbidden:
                         raise QueueError(f"Plaintext fields rejected by relay: {sorted(forbidden)}")
                     message_id = str(body.get("message_id", "")).strip()
-                    sender_username = str(body.get("sender_username", "")).strip()
+                    sender_username = str(body.get("sender_username", "")).strip().lower()
                     sender_device_id = str(body.get("sender_device_id", "")).strip()
-                    recipient_username = str(body.get("recipient_username", "")).strip()
+                    recipient_username = str(body.get("recipient_username", "")).strip().lower()
                     ciphertext_b64 = str(body.get("ciphertext_b64", "")).strip()
                     nonce_b64 = str(body.get("nonce_b64", "")).strip()
                     eph_pubkey_b64 = str(body.get("eph_pubkey_b64", "")).strip()
@@ -250,16 +362,15 @@ def make_handler(app: RelayApp) -> type[BaseHTTPRequestHandler]:
                             "expires_at_ms": res.expires_at_ms,
                             "status": res.status,
                         })
-                    replica_acks = 0
-                    if not is_replica_hop and app.replicator.enabled:
-                        replica_acks = app.replicator.replicate_post("/v1/messages", body, bearer=sender_token)
+                    replica_acks = app.replicator.replicate_post(parsed.path, body, bearer=sender_token) if (not is_replica_hop and app.replicator.enabled) else 0
                     self._send_json(202, {"results": results, "replica_acks": replica_acks})
                     return
 
                 if parsed.path == "/v1/messages/ack":
-                    body = self._read_json()
+                    raw_body, body = self._read_body_and_json()
+                    is_replica_hop = self._is_authenticated_replica_hop(parsed.path, raw_body)
                     message_id = str(body.get("message_id", "")).strip()
-                    recipient_username = str(body.get("recipient_username", "")).strip()
+                    recipient_username = str(body.get("recipient_username", "")).strip().lower()
                     recipient_device_id = str(body.get("recipient_device_id", "")).strip()
                     ciphertext_sha256 = str(body.get("ciphertext_sha256", "")).strip().lower()
                     if not message_id or not recipient_username or not recipient_device_id or not ciphertext_sha256:
@@ -270,15 +381,12 @@ def make_handler(app: RelayApp) -> type[BaseHTTPRequestHandler]:
                         recipient_username=recipient_username,
                         recipient_device_id=recipient_device_id,
                         ciphertext_sha256=ciphertext_sha256,
-                        require_signed_ack=app.config.require_signed_ack,
                         ack_signature_b64=str(body.get("ack_signature_b64", "")).strip(),
                         ack_timestamp_ms=int(body.get("ack_timestamp_ms", 0) or 0),
                         ack_nonce=str(body.get("ack_nonce", "")).strip(),
                         max_skew_seconds=app.config.ack_max_skew_seconds,
                     )
-                    replica_acks = 0
-                    if not is_replica_hop and app.replicator.enabled:
-                        replica_acks = app.replicator.replicate_post("/v1/messages/ack", body, bearer=recip_token)
+                    replica_acks = app.replicator.replicate_post(parsed.path, body, bearer=recip_token) if (not is_replica_hop and app.replicator.enabled) else 0
                     self._send_json(200, {
                         "message_id": ack.message_id,
                         "recipient_device_id": ack.recipient_device_id,
@@ -302,7 +410,7 @@ def make_handler(app: RelayApp) -> type[BaseHTTPRequestHandler]:
 
                 if parsed.path == "/v1/admin/migrate/import":
                     self._require_admin()
-                    snapshot = self._read_json()
+                    _, snapshot = self._read_body_and_json()
                     self._send_json(200, app.store.import_snapshot(snapshot))
                     return
 

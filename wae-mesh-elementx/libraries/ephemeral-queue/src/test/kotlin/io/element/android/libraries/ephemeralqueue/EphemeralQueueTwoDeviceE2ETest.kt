@@ -24,19 +24,73 @@ import java.util.concurrent.atomic.AtomicInteger
 
 class EphemeralQueueTwoDeviceE2ETest {
     private val json = Json { ignoreUnknownKeys = true }
+    private val enc = Base64.getEncoder()
 
     @Test
     fun `enforceHttps rejects plaintext http relay urls by default`() {
+        val ackKeys = EphemeralQueueSecurity.generateEd25519KeyPair()
         val thrown = runCatching {
-            EphemeralQueueConfig(listOf("http://relay.example.com"), "alice", "a1", "alice-token-secret-12345678", "alice-ack-key-secret-123456", enforceHttps = true)
+            EphemeralQueueConfig(
+                relayBaseUrls = listOf("http://relay.example.com"),
+                username = "alice",
+                deviceId = "a1",
+                deviceAuthToken = "alice-token-secret-12345678",
+                ed25519AckPrivateKey = ackKeys.privateKey,
+                enforceHttps = true,
+            )
         }.exceptionOrNull()
         assertThat(thrown).isInstanceOf(IllegalArgumentException::class.java)
+    }
+
+    @Test
+    fun `validateUsername enforces lowercase permanent ASCII rules`() {
+        assertThat(EphemeralQueueSecurity.validateUsername("alice_01").isSuccess).isTrue()
+        assertThat(EphemeralQueueSecurity.validateUsername("Alice").isFailure).isTrue()
+        assertThat(EphemeralQueueSecurity.validateUsername("ab").isFailure).isTrue()
+        assertThat(EphemeralQueueSecurity.validateUsername("admin").isFailure).isTrue()
+        assertThat(EphemeralQueueSecurity.validateUsername("al..ice").isFailure).isTrue()
     }
 
     @Test
     fun `pow solver satisfies verifyPow`() {
         val nonce = EphemeralQueueSecurity.solvePow("abcdef0123456789", 8)
         assertThat(EphemeralQueueSecurity.verifyPow("abcdef0123456789", nonce, 8)).isTrue()
+    }
+
+    @Test
+    fun `verified key trust store rejects unverified peers impersonators and unsigned devices`() = runTest {
+        val bobRoot = EphemeralQueueSecurity.generateEd25519KeyPair()
+        val malloryRoot = EphemeralQueueSecurity.generateEd25519KeyPair()
+        val bobX = X25519AesGcmMessageCipher.generateDeviceKeyPair()
+        val bobAck = EphemeralQueueSecurity.generateEd25519KeyPair()
+        val bobRootB64 = enc.encodeToString(bobRoot.publicKey)
+        val bobXB64 = enc.encodeToString(bobX.publicKey)
+        val bobAckB64 = enc.encodeToString(bobAck.publicKey)
+        val validSig = EphemeralQueueSecurity.signDeviceBinding(bobRoot.privateKey, "bob", "bob-phone", bobXB64, bobAckB64)
+        val bundle = PublicKeyBundleResponse(
+            username = "bob",
+            identityEd25519PubKeyB64 = bobRootB64,
+            identityFingerprintSha256 = EphemeralQueueSecurity.sha256Hex(bobRoot.publicKey),
+            devices = listOf(DeviceKeyRecord("bob-phone", bobXB64, EphemeralQueueSecurity.sha256Hex(bobX.publicKey), bobAckB64, validSig, "root_key", 1L)),
+        )
+
+        val trust = InMemoryVerifiedKeyTrustStore()
+        // Unverified peer must fail closed
+        assertThat(trust.verifyBundle(bundle).exceptionOrNull()).isInstanceOf(SecurityException::class.java)
+        // Pin genuine root key -> passes
+        trust.pinVerifiedIdentity("bob", bobRootB64)
+        assertThat(trust.verifyBundle(bundle).getOrThrow()).hasSize(1)
+        // Swapped root key (impersonation) -> rejected
+        val spoofBundle = bundle.copy(identityEd25519PubKeyB64 = enc.encodeToString(malloryRoot.publicKey))
+        assertThat(trust.verifyBundle(spoofBundle).exceptionOrNull()).isInstanceOf(SecurityException::class.java)
+        // Unsigned/rogue device -> rejected
+        val rogueBundle = bundle.copy(devices = listOf(bundle.devices.first().copy(deviceKeySignatureB64 = "")))
+        assertThat(trust.verifyBundle(rogueBundle).exceptionOrNull()).isInstanceOf(SecurityException::class.java)
+        // Recovered device requires explicit verification
+        val recBundle = bundle.copy(devices = listOf(DeviceKeyRecord("bob-new", bobXB64, EphemeralQueueSecurity.sha256Hex(bobX.publicKey), bobAckB64, "", "recovery_code", 2L)))
+        assertThat(trust.verifyBundle(recBundle).exceptionOrNull()).isInstanceOf(SecurityException::class.java)
+        trust.markDeviceVerifiedAfterRecovery("bob", "bob-new")
+        assertThat(trust.verifyBundle(recBundle).getOrThrow()).hasSize(1)
     }
 
     @Test
@@ -52,18 +106,20 @@ class EphemeralQueueTwoDeviceE2ETest {
         val bC = X25519AesGcmMessageCipher("bob", "bob-phone", bob.privateKey, dir)
         val eC = X25519AesGcmMessageCipher("bob", "bob-phone", eve.privateKey, dir)
         val secret = "Real X25519 + HKDF-SHA256 + AES-256-GCM secret!".toByteArray(Charsets.UTF_8)
-        val enc = aC.encrypt("bob", "bob-phone", secret)
-        val env = QueuedEnvelope("m1", "alice", "alice-phone", "bob", "bob-phone", Base64.getEncoder().encodeToString(enc.ciphertext), Base64.getEncoder().encodeToString(enc.nonce), Base64.getEncoder().encodeToString(enc.ephPubKey), EphemeralQueueSecurity.sha256Hex(enc.ciphertext), 1L, 2L)
-        assertThat(bC.decrypt(env, enc.ciphertext, enc.nonce, enc.ephPubKey)).isEqualTo(secret)
-        assertThat(runCatching { eC.decrypt(env, enc.ciphertext, enc.nonce, enc.ephPubKey) }.isFailure).isTrue()
+        val encPayload = aC.encrypt("bob", "bob-phone", secret)
+        val env = QueuedEnvelope("m1", "alice", "alice-phone", "bob", "bob-phone", enc.encodeToString(encPayload.ciphertext), enc.encodeToString(encPayload.nonce), enc.encodeToString(encPayload.ephPubKey), EphemeralQueueSecurity.sha256Hex(encPayload.ciphertext), 1L, 2L)
+        assertThat(bC.decrypt(env, encPayload.ciphertext, encPayload.nonce, encPayload.ephPubKey)).isEqualTo(secret)
+        assertThat(runCatching { eC.decrypt(env, encPayload.ciphertext, encPayload.nonce, encPayload.ephPubKey) }.isFailure).isTrue()
         assertThat(runCatching { aC.encrypt("carol", "carol-phone", secret) }.exceptionOrNull()).isInstanceOf(IllegalStateException::class.java)
     }
 
     @Test
-    fun `two-device delivery enforces save-before-ack and signed deletion`() = runTest {
+    fun `two-device delivery enforces save-before-ack and Ed25519 signed deletion`() = runTest {
         val queued = ConcurrentHashMap<String, QueuedEnvelope>()
         val acks = AtomicInteger(0)
-        val bobPhoneAckKey = "bob-phone-ack-key-secret-12345678"
+        val aliceAck = EphemeralQueueSecurity.generateEd25519KeyPair()
+        val bobPhoneAck = EphemeralQueueSecurity.generateEd25519KeyPair()
+        val bobPhoneAckPubB64 = enc.encodeToString(bobPhoneAck.publicKey)
         val bobPhoneKeys = X25519AesGcmMessageCipher.generateDeviceKeyPair()
         val aliceKeys = X25519AesGcmMessageCipher.generateDeviceKeyPair()
         val dir = InMemoryDevicePublicKeyDirectory().apply {
@@ -91,9 +147,14 @@ class EphemeralQueueTwoDeviceE2ETest {
                     req.method == "POST" && p == "/v1/messages/ack" -> {
                         val obj = json.parseToJsonElement(req.body.readUtf8()).jsonObject
                         val mid = obj["message_id"]!!.jsonPrimitive.content
+                        val user = obj["recipient_username"]!!.jsonPrimitive.content
                         val dev = obj["recipient_device_id"]!!.jsonPrimitive.content
-                        val expected = EphemeralQueueSecurity.signAckHmac(bobPhoneAckKey, mid, obj["recipient_username"]!!.jsonPrimitive.content, dev, obj["ciphertext_sha256"]!!.jsonPrimitive.content, obj["ack_timestamp_ms"]!!.jsonPrimitive.content.toLong(), obj["ack_nonce"]!!.jsonPrimitive.content)
-                        if (expected != obj["ack_signature_b64"]!!.jsonPrimitive.content) return MockResponse().setResponseCode(401)
+                        val sha = obj["ciphertext_sha256"]!!.jsonPrimitive.content
+                        val ts = obj["ack_timestamp_ms"]!!.jsonPrimitive.content.toLong()
+                        val nonce = obj["ack_nonce"]!!.jsonPrimitive.content
+                        val sig = obj["ack_signature_b64"]!!.jsonPrimitive.content
+                        val msgBytes = EphemeralQueueSecurity.canonicalAckBytesV2(mid, user, dev, sha, ts, nonce)
+                        if (!EphemeralQueueSecurity.verifyEd25519(bobPhoneAckPubB64, msgBytes, sig)) return MockResponse().setResponseCode(401)
                         acks.incrementAndGet()
                         MockResponse().setResponseCode(200).setBody("""{"message_id":"$mid","recipient_device_id":"$dev","deleted":${queued.remove("$mid:$dev") != null},"status":"deleted","replica_acks":0}""")
                     }
@@ -105,16 +166,16 @@ class EphemeralQueueTwoDeviceE2ETest {
         try {
             val url = server.url("/").toString().trimEnd('/')
             val alice = EphemeralQueueClient(
-                EphemeralQueueConfig(listOf(url), "alice", "alice-phone", "alice-token-secret-12345678", "alice-ack-key-secret-123456", enforceHttps = false),
+                EphemeralQueueConfig(listOf(url), "alice", "alice-phone", "alice-token-secret-12345678", aliceAck.privateKey, enforceHttps = false),
                 X25519AesGcmMessageCipher("alice", "alice-phone", aliceKeys.privateKey, dir),
                 object : DurableLocalMessageSink { override suspend fun persistDurably(message: DecryptedIncomingMessage) = Result.success(Unit) },
             )
-            alice.enqueueEncryptedMessage("bob", listOf("bob-phone"), "E2EE save-before-ack".toByteArray(Charsets.UTF_8), "e2e-1").getOrThrow()
+            alice.enqueueEncryptedMessage("bob", listOf("bob-phone"), "E2EE Ed25519 save-before-ack".toByteArray(Charsets.UTF_8), "e2e-1").getOrThrow()
 
             val failSave = AtomicBoolean(true)
             val saved = mutableListOf<String>()
             val bob = EphemeralQueueClient(
-                EphemeralQueueConfig(listOf(url), "bob", "bob-phone", "bob-token-secret-1234567890", bobPhoneAckKey, enforceHttps = false),
+                EphemeralQueueConfig(listOf(url), "bob", "bob-phone", "bob-token-secret-1234567890", bobPhoneAck.privateKey, enforceHttps = false),
                 X25519AesGcmMessageCipher("bob", "bob-phone", bobPhoneKeys.privateKey, dir),
                 object : DurableLocalMessageSink {
                     override suspend fun persistDurably(message: DecryptedIncomingMessage): Result<Unit> {
@@ -127,7 +188,7 @@ class EphemeralQueueTwoDeviceE2ETest {
             assertThat(acks.get()).isEqualTo(0)
             failSave.set(false)
             assertThat(bob.pollAndDeliver().getOrThrow().acknowledged).isEqualTo(1)
-            assertThat(saved).containsExactly("E2EE save-before-ack")
+            assertThat(saved).containsExactly("E2EE Ed25519 save-before-ack")
             assertThat(queued).isEmpty()
         } finally {
             server.shutdown()

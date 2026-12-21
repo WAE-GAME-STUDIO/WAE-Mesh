@@ -16,20 +16,24 @@ import time
 from dataclasses import dataclass
 from typing import Any
 
-from .security import verify_ack_hmac
+from .security import (
+    ED25519_BACKEND,
+    canonical_ack_string_v2,
+    canonical_device_binding_v2,
+    canonical_revocation_v2,
+    decode_fixed_b64,
+    key_fingerprint_sha256,
+    normalize_and_validate_username,
+    verify_ed25519_raw,
+)
 
 
 def now_ms() -> int:
     return int(time.time() * 1000)
 
 
-def hash_token(token: str, salt_hex: str) -> str:
-    return hashlib.sha256(f"{salt_hex}:{token}".encode("utf-8")).hexdigest()
-
-
-def compute_ciphertext_sha256(ciphertext_b64: str) -> str:
-    raw = base64.b64decode(ciphertext_b64, validate=True)
-    return hashlib.sha256(raw).hexdigest()
+def hash_secret(value: str, salt_hex: str) -> str:
+    return hashlib.sha256(f"{salt_hex}:{value}".encode("utf-8")).hexdigest()
 
 
 def _harden_file_permissions(path: str) -> None:
@@ -82,7 +86,7 @@ class AckResult:
 
 
 class SqliteWalQueueStore:
-    """Crash-durable SQLite WAL ephemeral queue with 0600 permissions and signed ACKs."""
+    """Crash-durable SQLite WAL queue with permanent identities, Ed25519 ACKs, revocation & recovery."""
 
     def __init__(
         self,
@@ -119,20 +123,34 @@ class SqliteWalQueueStore:
             self._conn.execute("PRAGMA secure_delete=ON;")
             self._conn.execute(
                 """
+                CREATE TABLE IF NOT EXISTS accounts (
+                    username TEXT PRIMARY KEY NOT NULL,
+                    identity_ed25519_pubkey_b64 TEXT NOT NULL,
+                    recovery_salt TEXT NOT NULL,
+                    recovery_hash TEXT NOT NULL,
+                    created_at_ms INTEGER NOT NULL
+                );
+                """
+            )
+            self._conn.execute(
+                """
                 CREATE TABLE IF NOT EXISTS devices (
                     username TEXT NOT NULL,
                     device_id TEXT NOT NULL,
                     token_salt TEXT NOT NULL,
                     token_hash TEXT NOT NULL,
-                    ack_key TEXT NOT NULL DEFAULT '',
+                    x25519_pubkey_b64 TEXT NOT NULL,
+                    ed25519_ack_pubkey_b64 TEXT NOT NULL,
+                    device_key_signature_b64 TEXT NOT NULL,
+                    authorized_by TEXT NOT NULL DEFAULT 'root_key',
                     created_at_ms INTEGER NOT NULL,
-                    PRIMARY KEY (username, device_id)
+                    revoked_at_ms INTEGER,
+                    revoked_reason TEXT,
+                    PRIMARY KEY (username, device_id),
+                    FOREIGN KEY (username) REFERENCES accounts(username)
                 );
                 """
             )
-            cols = {r["name"] for r in self._conn.execute("PRAGMA table_info(devices);").fetchall()}
-            if "ack_key" not in cols:
-                self._conn.execute("ALTER TABLE devices ADD COLUMN ack_key TEXT NOT NULL DEFAULT '';")
             self._conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS queued_messages (
@@ -172,56 +190,453 @@ class SqliteWalQueueStore:
             )
             self._conn.execute(
                 """
-                CREATE TABLE IF NOT EXISTS ack_nonces (
-                    recipient_username TEXT NOT NULL,
-                    recipient_device_id TEXT NOT NULL,
+                CREATE TABLE IF NOT EXISTS used_nonces (
+                    scope TEXT NOT NULL,
+                    username TEXT NOT NULL,
+                    device_id TEXT NOT NULL,
                     nonce TEXT NOT NULL,
                     expires_at_ms INTEGER NOT NULL,
-                    PRIMARY KEY (recipient_username, recipient_device_id, nonce)
+                    PRIMARY KEY (scope, username, device_id, nonce)
                 );
                 """
             )
 
-    def register_device(self, username: str, device_id: str, auth_token: str, ack_key: str = "") -> bool:
-        if not username or not device_id or len(auth_token) < 16:
-            raise QueueError("username, device_id, and auth_token (>=16 chars) are required")
-        effective_ack_key = ack_key.strip() if ack_key else hashlib.sha256(f"waemesh-ack:{auth_token}".encode("utf-8")).hexdigest()
+    def check_username_availability(self, raw_username: str) -> dict[str, Any]:
+        username, valid, reason = normalize_and_validate_username(raw_username)
+        if not valid:
+            return {"username": username, "valid": False, "available": False, "reason": reason}
+        with self._lock:
+            row = self._conn.execute("SELECT 1 FROM accounts WHERE username=?", (username,)).fetchone()
+        return {
+            "username": username,
+            "valid": True,
+            "available": row is None,
+            "reason": "available" if row is None else "already_taken_permanently",
+        }
+
+    def _validate_device_keys(
+        self,
+        *,
+        username: str,
+        device_id: str,
+        auth_token: str,
+        x25519_pubkey_b64: str,
+        ed25519_ack_pubkey_b64: str,
+    ) -> None:
+        if not device_id or len(device_id) > 64:
+            raise QueueError("device_id must be 1..64 characters")
+        if len(auth_token) < 16:
+            raise QueueError("auth_token must be at least 16 characters")
+        if decode_fixed_b64(x25519_pubkey_b64, 32) is None:
+            raise QueueError("x25519_pubkey_b64 must be a valid base64-encoded 32-byte X25519 public key")
+        if decode_fixed_b64(ed25519_ack_pubkey_b64, 32) is None:
+            raise QueueError("ed25519_ack_pubkey_b64 must be a valid base64-encoded 32-byte Ed25519 public key")
+
+    def _validate_recovery_commitment(self, commitment_sha256: str) -> str:
+        c = commitment_sha256.strip().lower()
+        if len(c) != 64 or any(ch not in "0123456789abcdef" for ch in c):
+            raise QueueError("recovery_commitment_sha256 must be a 64-char lowercase hex SHA-256 commitment")
+        return c
+
+    def register_identity(
+        self,
+        *,
+        raw_username: str,
+        identity_ed25519_pubkey_b64: str,
+        recovery_commitment_sha256: str,
+        device_id: str,
+        auth_token: str,
+        x25519_pubkey_b64: str,
+        ed25519_ack_pubkey_b64: str,
+        device_key_signature_b64: str,
+    ) -> dict[str, Any]:
+        username, valid, reason = normalize_and_validate_username(raw_username)
+        if not valid:
+            raise QueueError(reason, status_code=400)
+        raw_id_pub = decode_fixed_b64(identity_ed25519_pubkey_b64, 32)
+        if raw_id_pub is None:
+            raise QueueError("identity_ed25519_pubkey_b64 must be a valid base64-encoded 32-byte Ed25519 public key")
+        rec_commit = self._validate_recovery_commitment(recovery_commitment_sha256)
+        self._validate_device_keys(
+            username=username,
+            device_id=device_id,
+            auth_token=auth_token,
+            x25519_pubkey_b64=x25519_pubkey_b64,
+            ed25519_ack_pubkey_b64=ed25519_ack_pubkey_b64,
+        )
+        binding_msg = canonical_device_binding_v2(
+            username=username,
+            device_id=device_id,
+            x25519_pubkey_b64=x25519_pubkey_b64,
+            ed25519_ack_pubkey_b64=ed25519_ack_pubkey_b64,
+        )
+        if not verify_ed25519_raw(identity_ed25519_pubkey_b64, binding_msg, device_key_signature_b64):
+            raise AuthError("Invalid root Ed25519 device binding signature", status_code=401)
+
         with self._lock:
             self._conn.execute("BEGIN IMMEDIATE;")
             try:
-                existing = self._conn.execute(
-                    "SELECT token_salt, token_hash FROM devices WHERE username=? AND device_id=?",
-                    (username, device_id),
-                ).fetchone()
+                existing = self._conn.execute("SELECT 1 FROM accounts WHERE username=?", (username,)).fetchone()
                 if existing is not None:
-                    ok = hmac.compare_digest(existing["token_hash"], hash_token(auth_token, existing["token_salt"]))
-                    self._conn.execute("COMMIT;")
-                    if not ok:
-                        raise ConflictError("Device already registered with a different token")
-                    return False
-                salt = secrets.token_hex(16)
+                    raise ConflictError("Username is already permanently claimed")
+                rec_salt = secrets.token_hex(16)
+                tok_salt = secrets.token_hex(16)
+                ts = now_ms()
                 self._conn.execute(
-                    "INSERT INTO devices (username, device_id, token_salt, token_hash, ack_key, created_at_ms) VALUES (?, ?, ?, ?, ?, ?)",
-                    (username, device_id, salt, hash_token(auth_token, salt), effective_ack_key, now_ms()),
+                    "INSERT INTO accounts (username, identity_ed25519_pubkey_b64, recovery_salt, recovery_hash, created_at_ms) VALUES (?, ?, ?, ?, ?)",
+                    (username, identity_ed25519_pubkey_b64, rec_salt, hash_secret(rec_commit, rec_salt), ts),
+                )
+                self._conn.execute(
+                    """
+                    INSERT INTO devices (
+                        username, device_id, token_salt, token_hash,
+                        x25519_pubkey_b64, ed25519_ack_pubkey_b64, device_key_signature_b64,
+                        authorized_by, created_at_ms
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, 'root_key', ?)
+                    """,
+                    (
+                        username, device_id, tok_salt, hash_secret(auth_token, tok_salt),
+                        x25519_pubkey_b64, ed25519_ack_pubkey_b64, device_key_signature_b64, ts,
+                    ),
                 )
                 self._conn.execute("COMMIT;")
-                return True
+                _harden_file_permissions(self._db_path)
+                return {
+                    "username": username,
+                    "device_id": device_id,
+                    "identity_fingerprint_sha256": key_fingerprint_sha256(raw_id_pub),
+                    "permanent": True,
+                    "created": True,
+                }
             except Exception:
                 if self._conn.in_transaction:
                     self._conn.execute("ROLLBACK;")
                 raise
 
-    def verify_device_token(self, username: str, device_id: str, auth_token: str) -> bool:
-        if not auth_token:
+    def register_device(
+        self,
+        *,
+        raw_username: str,
+        device_id: str,
+        auth_token: str,
+        x25519_pubkey_b64: str,
+        ed25519_ack_pubkey_b64: str,
+        device_key_signature_b64: str,
+    ) -> dict[str, Any]:
+        username, valid, reason = normalize_and_validate_username(raw_username)
+        if not valid:
+            raise QueueError(reason, status_code=400)
+        self._validate_device_keys(
+            username=username,
+            device_id=device_id,
+            auth_token=auth_token,
+            x25519_pubkey_b64=x25519_pubkey_b64,
+            ed25519_ack_pubkey_b64=ed25519_ack_pubkey_b64,
+        )
+
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE;")
+            try:
+                acct = self._conn.execute(
+                    "SELECT identity_ed25519_pubkey_b64 FROM accounts WHERE username=?",
+                    (username,),
+                ).fetchone()
+                if acct is None:
+                    raise QueueError("Account does not exist; call /v1/identities/register first", status_code=404)
+                binding_msg = canonical_device_binding_v2(
+                    username=username,
+                    device_id=device_id,
+                    x25519_pubkey_b64=x25519_pubkey_b64,
+                    ed25519_ack_pubkey_b64=ed25519_ack_pubkey_b64,
+                )
+                if not verify_ed25519_raw(acct["identity_ed25519_pubkey_b64"], binding_msg, device_key_signature_b64):
+                    raise AuthError("Device registration must be signed by account root Ed25519 key", status_code=401)
+
+                existing = self._conn.execute(
+                    "SELECT token_salt, token_hash, revoked_at_ms FROM devices WHERE username=? AND device_id=?",
+                    (username, device_id),
+                ).fetchone()
+                if existing is not None:
+                    if existing["revoked_at_ms"] is not None:
+                        raise AuthError("Device ID was permanently revoked and cannot be re-registered", status_code=403)
+                    ok = hmac.compare_digest(existing["token_hash"], hash_secret(auth_token, existing["token_salt"]))
+                    self._conn.execute("COMMIT;")
+                    if not ok:
+                        raise ConflictError("Device already registered with different credentials")
+                    return {"username": username, "device_id": device_id, "created": False, "authorized_by": "root_key"}
+
+                tok_salt = secrets.token_hex(16)
+                self._conn.execute(
+                    """
+                    INSERT INTO devices (
+                        username, device_id, token_salt, token_hash,
+                        x25519_pubkey_b64, ed25519_ack_pubkey_b64, device_key_signature_b64,
+                        authorized_by, created_at_ms
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, 'root_key', ?)
+                    """,
+                    (
+                        username, device_id, tok_salt, hash_secret(auth_token, tok_salt),
+                        x25519_pubkey_b64, ed25519_ack_pubkey_b64, device_key_signature_b64, now_ms(),
+                    ),
+                )
+                self._conn.execute("COMMIT;")
+                return {"username": username, "device_id": device_id, "created": True, "authorized_by": "root_key"}
+            except Exception:
+                if self._conn.in_transaction:
+                    self._conn.execute("ROLLBACK;")
+                raise
+
+    def get_public_key_bundle(self, raw_username: str) -> dict[str, Any]:
+        username, valid, reason = normalize_and_validate_username(raw_username)
+        if not valid:
+            raise QueueError(reason, status_code=400)
+        with self._lock:
+            acct = self._conn.execute(
+                "SELECT username, identity_ed25519_pubkey_b64, created_at_ms FROM accounts WHERE username=?",
+                (username,),
+            ).fetchone()
+            if acct is None:
+                raise QueueError("Identity not found", status_code=404)
+            rows = self._conn.execute(
+                """
+                SELECT device_id, x25519_pubkey_b64, ed25519_ack_pubkey_b64,
+                       device_key_signature_b64, authorized_by, created_at_ms
+                FROM devices
+                WHERE username=? AND revoked_at_ms IS NULL
+                ORDER BY created_at_ms ASC
+                """,
+                (username,),
+            ).fetchall()
+        id_raw = decode_fixed_b64(acct["identity_ed25519_pubkey_b64"], 32) or b""
+        devices = []
+        for r in rows:
+            x_raw = decode_fixed_b64(r["x25519_pubkey_b64"], 32) or b""
+            devices.append({
+                "device_id": r["device_id"],
+                "x25519_pubkey_b64": r["x25519_pubkey_b64"],
+                "x25519_fingerprint_sha256": key_fingerprint_sha256(x_raw),
+                "ed25519_ack_pubkey_b64": r["ed25519_ack_pubkey_b64"],
+                "device_key_signature_b64": r["device_key_signature_b64"],
+                "authorized_by": r["authorized_by"],
+                "created_at_ms": int(r["created_at_ms"]),
+            })
+        return {
+            "username": acct["username"],
+            "identity_ed25519_pubkey_b64": acct["identity_ed25519_pubkey_b64"],
+            "identity_fingerprint_sha256": key_fingerprint_sha256(id_raw),
+            "devices": devices,
+        }
+
+    def verify_device_token(self, raw_username: str, device_id: str, auth_token: str) -> bool:
+        if not auth_token or not device_id:
+            return False
+        username, valid, _ = normalize_and_validate_username(raw_username)
+        if not valid:
             return False
         with self._lock:
             row = self._conn.execute(
-                "SELECT token_salt, token_hash FROM devices WHERE username=? AND device_id=?",
+                "SELECT token_salt, token_hash, revoked_at_ms FROM devices WHERE username=? AND device_id=?",
                 (username, device_id),
             ).fetchone()
             if row is None:
                 return False
-            return hmac.compare_digest(row["token_hash"], hash_token(auth_token, row["token_salt"]))
+            if row["revoked_at_ms"] is not None:
+                raise AuthError("Device has been permanently revoked", status_code=403)
+            return hmac.compare_digest(row["token_hash"], hash_secret(auth_token, row["token_salt"]))
+
+    def revoke_device(
+        self,
+        *,
+        raw_username: str,
+        target_device_id: str,
+        reason: str,
+        timestamp_ms: int,
+        nonce: str,
+        signature_b64: str,
+        max_skew_seconds: int = 300,
+    ) -> dict[str, Any]:
+        username, valid, err = normalize_and_validate_username(raw_username)
+        if not valid:
+            raise QueueError(err, status_code=400)
+        if not target_device_id or not nonce or not signature_b64 or timestamp_ms <= 0:
+            raise AuthError("Signed root-key revocation required", status_code=401)
+        clean_reason = reason.strip()[:64] or "user_revoked"
+        cur_ts = now_ms()
+        if abs(cur_ts - timestamp_ms) > max_skew_seconds * 1000:
+            raise AuthError("Revocation timestamp outside freshness window", status_code=401)
+
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE;")
+            try:
+                acct = self._conn.execute(
+                    "SELECT identity_ed25519_pubkey_b64 FROM accounts WHERE username=?",
+                    (username,),
+                ).fetchone()
+                if acct is None:
+                    raise QueueError("Identity not found", status_code=404)
+                msg = canonical_revocation_v2(
+                    username=username,
+                    device_id=target_device_id,
+                    reason=clean_reason,
+                    timestamp_ms=timestamp_ms,
+                    nonce=nonce,
+                )
+                if not verify_ed25519_raw(acct["identity_ed25519_pubkey_b64"], msg, signature_b64):
+                    raise AuthError("Invalid root Ed25519 revocation signature", status_code=401)
+                used = self._conn.execute(
+                    "SELECT 1 FROM used_nonces WHERE scope='revoke' AND username=? AND device_id=? AND nonce=?",
+                    (username, target_device_id, nonce),
+                ).fetchone()
+                if used is not None:
+                    raise ConflictError("Revocation nonce already used")
+
+                dev = self._conn.execute(
+                    "SELECT revoked_at_ms FROM devices WHERE username=? AND device_id=?",
+                    (username, target_device_id),
+                ).fetchone()
+                if dev is None:
+                    raise QueueError("Target device not found", status_code=404)
+
+                self._conn.execute(
+                    "INSERT INTO used_nonces (scope, username, device_id, nonce, expires_at_ms) VALUES ('revoke', ?, ?, ?, ?)",
+                    (username, target_device_id, nonce, cur_ts + max_skew_seconds * 2000),
+                )
+                purged = 0
+                if dev["revoked_at_ms"] is None:
+                    self._conn.execute(
+                        "UPDATE devices SET revoked_at_ms=?, revoked_reason=? WHERE username=? AND device_id=?",
+                        (cur_ts, clean_reason, username, target_device_id),
+                    )
+                    purged = int(
+                        self._conn.execute(
+                            "DELETE FROM queued_messages WHERE recipient_username=? AND recipient_device_id=?",
+                            (username, target_device_id),
+                        ).rowcount or 0
+                    )
+                self._conn.execute("COMMIT;")
+                return {
+                    "username": username,
+                    "device_id": target_device_id,
+                    "revoked": True,
+                    "queued_messages_purged": purged,
+                }
+            except Exception:
+                if self._conn.in_transaction:
+                    self._conn.execute("ROLLBACK;")
+                raise
+
+    def recover_account_with_code(
+        self,
+        *,
+        raw_username: str,
+        recovery_commitment_sha256: str,
+        new_recovery_commitment_sha256: str,
+        new_device_id: str,
+        new_auth_token: str,
+        new_x25519_pubkey_b64: str,
+        new_ed25519_ack_pubkey_b64: str,
+        device_key_signature_b64: str = "",
+        revoke_device_ids: list[str] | None = None,
+    ) -> dict[str, Any]:
+        username, valid, err = normalize_and_validate_username(raw_username)
+        if not valid:
+            raise QueueError(err, status_code=400)
+        provided_commit = self._validate_recovery_commitment(recovery_commitment_sha256)
+        next_commit = self._validate_recovery_commitment(new_recovery_commitment_sha256)
+        if hmac.compare_digest(provided_commit, next_commit):
+            raise QueueError("New recovery commitment must rotate to a fresh code")
+        self._validate_device_keys(
+            username=username,
+            device_id=new_device_id,
+            auth_token=new_auth_token,
+            x25519_pubkey_b64=new_x25519_pubkey_b64,
+            ed25519_ack_pubkey_b64=new_ed25519_ack_pubkey_b64,
+        )
+
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE;")
+            try:
+                acct = self._conn.execute(
+                    "SELECT identity_ed25519_pubkey_b64, recovery_salt, recovery_hash FROM accounts WHERE username=?",
+                    (username,),
+                ).fetchone()
+                if acct is None:
+                    raise AuthError("Invalid recovery credentials", status_code=401)
+                if not hmac.compare_digest(acct["recovery_hash"], hash_secret(provided_commit, acct["recovery_salt"])):
+                    raise AuthError("Invalid recovery credentials", status_code=401)
+
+                authorized_by = "recovery_code"
+                if device_key_signature_b64:
+                    binding_msg = canonical_device_binding_v2(
+                        username=username,
+                        device_id=new_device_id,
+                        x25519_pubkey_b64=new_x25519_pubkey_b64,
+                        ed25519_ack_pubkey_b64=new_ed25519_ack_pubkey_b64,
+                    )
+                    if verify_ed25519_raw(acct["identity_ed25519_pubkey_b64"], binding_msg, device_key_signature_b64):
+                        authorized_by = "root_key"
+
+                existing = self._conn.execute(
+                    "SELECT 1 FROM devices WHERE username=? AND device_id=?",
+                    (username, new_device_id),
+                ).fetchone()
+                if existing is not None:
+                    raise ConflictError("new_device_id already exists")
+
+                cur_ts = now_ms()
+                revoked_count = 0
+                purged_count = 0
+                for old_dev in revoke_device_ids or []:
+                    old_dev = str(old_dev).strip()
+                    if not old_dev:
+                        continue
+                    cur = self._conn.execute(
+                        "UPDATE devices SET revoked_at_ms=?, revoked_reason='account_recovery' WHERE username=? AND device_id=? AND revoked_at_ms IS NULL",
+                        (cur_ts, username, old_dev),
+                    )
+                    revoked_count += int(cur.rowcount or 0)
+                    purged_count += int(
+                        self._conn.execute(
+                            "DELETE FROM queued_messages WHERE recipient_username=? AND recipient_device_id=?",
+                            (username, old_dev),
+                        ).rowcount or 0
+                    )
+
+                # Rotate single-use recovery code atomically.
+                new_rec_salt = secrets.token_hex(16)
+                self._conn.execute(
+                    "UPDATE accounts SET recovery_salt=?, recovery_hash=? WHERE username=?",
+                    (new_rec_salt, hash_secret(next_commit, new_rec_salt), username),
+                )
+                tok_salt = secrets.token_hex(16)
+                self._conn.execute(
+                    """
+                    INSERT INTO devices (
+                        username, device_id, token_salt, token_hash,
+                        x25519_pubkey_b64, ed25519_ack_pubkey_b64, device_key_signature_b64,
+                        authorized_by, created_at_ms
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        username, new_device_id, tok_salt, hash_secret(new_auth_token, tok_salt),
+                        new_x25519_pubkey_b64, new_ed25519_ack_pubkey_b64, device_key_signature_b64,
+                        authorized_by, cur_ts,
+                    ),
+                )
+                self._conn.execute("COMMIT;")
+                return {
+                    "username": username,
+                    "new_device_id": new_device_id,
+                    "authorized_by": authorized_by,
+                    "revoked_devices": revoked_count,
+                    "queued_messages_purged": purged_count,
+                    "recovery_code_rotated": True,
+                    "peer_reverification_required": authorized_by != "root_key",
+                }
+            except Exception:
+                if self._conn.in_transaction:
+                    self._conn.execute("ROLLBACK;")
+                raise
 
     def enqueue(
         self,
@@ -239,10 +654,10 @@ class SqliteWalQueueStore:
         try:
             raw_ct = base64.b64decode(ciphertext_b64, validate=True)
             base64.b64decode(nonce_b64, validate=True)
-            if eph_pubkey_b64:
-                base64.b64decode(eph_pubkey_b64, validate=True)
         except Exception as exc:
-            raise QueueError("Invalid base64 encoding for ciphertext, nonce, or eph_pubkey") from exc
+            raise QueueError("Invalid base64 encoding for ciphertext or nonce") from exc
+        if decode_fixed_b64(eph_pubkey_b64, 32) is None:
+            raise QueueError("eph_pubkey_b64 must be a valid 32-byte X25519 ephemeral public key")
 
         payload_bytes = len(raw_ct)
         if payload_bytes == 0 or payload_bytes > self._max_payload_bytes:
@@ -255,6 +670,15 @@ class SqliteWalQueueStore:
         with self._lock:
             self._conn.execute("BEGIN IMMEDIATE;")
             try:
+                rec_dev = self._conn.execute(
+                    "SELECT revoked_at_ms FROM devices WHERE username=? AND device_id=?",
+                    (recipient_username, recipient_device_id),
+                ).fetchone()
+                if rec_dev is None:
+                    raise QueueError("Recipient device is not registered", status_code=404)
+                if rec_dev["revoked_at_ms"] is not None:
+                    raise AuthError("Recipient device has been revoked; refusing enqueue", status_code=403)
+
                 tomb = self._conn.execute(
                     "SELECT expires_at_ms FROM ack_tombstones WHERE message_id=? AND recipient_device_id=? AND expires_at_ms > ?",
                     (message_id, recipient_device_id, cur_ts),
@@ -367,42 +791,47 @@ class SqliteWalQueueStore:
         recipient_username: str,
         recipient_device_id: str,
         ciphertext_sha256: str,
-        require_signed_ack: bool = False,
-        ack_signature_b64: str = "",
-        ack_timestamp_ms: int = 0,
-        ack_nonce: str = "",
+        ack_signature_b64: str,
+        ack_timestamp_ms: int,
+        ack_nonce: str,
         max_skew_seconds: int = 300,
     ) -> AckResult:
+        """Delete queued ciphertext ONLY after verifying a fresh, non-replayed Ed25519 device signature."""
         with self._lock:
             self._conn.execute("BEGIN IMMEDIATE;")
             try:
                 cur_ts = now_ms()
-                if require_signed_ack:
-                    if not ack_signature_b64 or not ack_nonce or ack_timestamp_ms <= 0:
-                        raise AuthError("Signed ACK required (ack_signature_b64, ack_timestamp_ms, ack_nonce)", status_code=401)
-                    if abs(cur_ts - ack_timestamp_ms) > max_skew_seconds * 1000:
-                        raise AuthError("Signed ACK timestamp outside freshness window", status_code=401)
-                    dev = self._conn.execute(
-                        "SELECT ack_key FROM devices WHERE username=? AND device_id=?",
-                        (recipient_username, recipient_device_id),
-                    ).fetchone()
-                    if dev is None or not verify_ack_hmac(
-                        dev["ack_key"],
-                        ack_signature_b64,
-                        message_id=message_id,
-                        recipient_username=recipient_username,
-                        recipient_device_id=recipient_device_id,
-                        ciphertext_sha256=ciphertext_sha256,
-                        timestamp_ms=ack_timestamp_ms,
-                        nonce=ack_nonce,
-                    ):
-                        raise AuthError("Invalid ACK signature; message retained", status_code=401)
-                    used = self._conn.execute(
-                        "SELECT 1 FROM ack_nonces WHERE recipient_username=? AND recipient_device_id=? AND nonce=?",
-                        (recipient_username, recipient_device_id, ack_nonce),
-                    ).fetchone()
-                    if used is not None:
-                        raise ConflictError("ACK nonce already used (replay rejected); message retained")
+                if not ack_signature_b64 or not ack_nonce or ack_timestamp_ms <= 0:
+                    raise AuthError("Ed25519 signed ACK required (ack_signature_b64, ack_timestamp_ms, ack_nonce)", status_code=401)
+                if abs(cur_ts - ack_timestamp_ms) > max_skew_seconds * 1000:
+                    raise AuthError("Signed ACK timestamp outside freshness window", status_code=401)
+
+                dev = self._conn.execute(
+                    "SELECT ed25519_ack_pubkey_b64, revoked_at_ms FROM devices WHERE username=? AND device_id=?",
+                    (recipient_username, recipient_device_id),
+                ).fetchone()
+                if dev is None:
+                    raise AuthError("Device not registered; message retained", status_code=401)
+                if dev["revoked_at_ms"] is not None:
+                    raise AuthError("Device revoked; ACK rejected", status_code=403)
+
+                ack_msg = canonical_ack_string_v2(
+                    message_id=message_id,
+                    recipient_username=recipient_username,
+                    recipient_device_id=recipient_device_id,
+                    ciphertext_sha256=ciphertext_sha256,
+                    timestamp_ms=ack_timestamp_ms,
+                    nonce=ack_nonce,
+                )
+                if not verify_ed25519_raw(dev["ed25519_ack_pubkey_b64"], ack_msg, ack_signature_b64):
+                    raise AuthError("Invalid Ed25519 ACK signature; message retained", status_code=401)
+
+                used = self._conn.execute(
+                    "SELECT 1 FROM used_nonces WHERE scope='ack' AND username=? AND device_id=? AND nonce=?",
+                    (recipient_username, recipient_device_id, ack_nonce),
+                ).fetchone()
+                if used is not None:
+                    raise ConflictError("ACK nonce already used (replay rejected); message retained")
 
                 row = self._conn.execute(
                     "SELECT recipient_username, ciphertext_sha256, expires_at_ms FROM queued_messages WHERE message_id=? AND recipient_device_id=?",
@@ -416,11 +845,10 @@ class SqliteWalQueueStore:
                 if not hmac.compare_digest(row["ciphertext_sha256"], ciphertext_sha256):
                     raise ConflictError("ACK ciphertext_sha256 mismatch; message retained")
 
-                if require_signed_ack:
-                    self._conn.execute(
-                        "INSERT INTO ack_nonces (recipient_username, recipient_device_id, nonce, expires_at_ms) VALUES (?, ?, ?, ?)",
-                        (recipient_username, recipient_device_id, ack_nonce, cur_ts + max_skew_seconds * 2000),
-                    )
+                self._conn.execute(
+                    "INSERT INTO used_nonces (scope, username, device_id, nonce, expires_at_ms) VALUES ('ack', ?, ?, ?, ?)",
+                    (recipient_username, recipient_device_id, ack_nonce, cur_ts + max_skew_seconds * 2000),
+                )
                 tomb_exp = max(cur_ts + self._tombstone_ttl_ms, int(row["expires_at_ms"]))
                 self._conn.execute(
                     "INSERT OR REPLACE INTO ack_tombstones (message_id, recipient_device_id, expires_at_ms) VALUES (?, ?, ?)",
@@ -445,7 +873,7 @@ class SqliteWalQueueStore:
                 cur_ts = now_ms()
                 m = int(self._conn.execute("DELETE FROM queued_messages WHERE expires_at_ms <= ?", (cur_ts,)).rowcount or 0)
                 t = int(self._conn.execute("DELETE FROM ack_tombstones WHERE expires_at_ms <= ?", (cur_ts,)).rowcount or 0)
-                n = int(self._conn.execute("DELETE FROM ack_nonces WHERE expires_at_ms <= ?", (cur_ts,)).rowcount or 0)
+                n = int(self._conn.execute("DELETE FROM used_nonces WHERE expires_at_ms <= ?", (cur_ts,)).rowcount or 0)
                 self._expired_purged_total += m
                 self._conn.execute("COMMIT;")
                 return {"messages_purged": m, "tombstones_purged": t, "nonces_purged": n}
@@ -457,10 +885,11 @@ class SqliteWalQueueStore:
     def export_snapshot(self) -> dict[str, Any]:
         with self._lock:
             cur_ts = now_ms()
-            devices = [dict(r) for r in self._conn.execute("SELECT username, device_id, token_salt, token_hash, ack_key, created_at_ms FROM devices").fetchall()]
+            accounts = [dict(r) for r in self._conn.execute("SELECT * FROM accounts").fetchall()]
+            devices = [dict(r) for r in self._conn.execute("SELECT * FROM devices").fetchall()]
             messages = [dict(r) for r in self._conn.execute("SELECT * FROM queued_messages WHERE expires_at_ms > ?", (cur_ts,)).fetchall()]
             tombstones = [dict(r) for r in self._conn.execute("SELECT * FROM ack_tombstones WHERE expires_at_ms > ?", (cur_ts,)).fetchall()]
-            payload = {"version": 2, "exported_at_ms": cur_ts, "devices": devices, "messages": messages, "tombstones": tombstones}
+            payload = {"version": 3, "exported_at_ms": cur_ts, "accounts": accounts, "devices": devices, "messages": messages, "tombstones": tombstones}
             canonical = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
             return {"payload": payload, "sha256": hashlib.sha256(canonical).hexdigest()}
 
@@ -474,14 +903,31 @@ class SqliteWalQueueStore:
             raise QueueError("Snapshot integrity checksum mismatch")
 
         cur_ts = now_ms()
-        imp_d = imp_m = imp_t = 0
+        imp_a = imp_d = imp_m = imp_t = 0
         with self._lock:
             self._conn.execute("BEGIN IMMEDIATE;")
             try:
+                for a in payload.get("accounts", []):
+                    cur = self._conn.execute(
+                        "INSERT OR IGNORE INTO accounts (username, identity_ed25519_pubkey_b64, recovery_salt, recovery_hash, created_at_ms) VALUES (?, ?, ?, ?, ?)",
+                        (a["username"], a["identity_ed25519_pubkey_b64"], a["recovery_salt"], a["recovery_hash"], int(a["created_at_ms"])),
+                    )
+                    imp_a += int(cur.rowcount or 0)
                 for d in payload.get("devices", []):
                     cur = self._conn.execute(
-                        "INSERT OR IGNORE INTO devices (username, device_id, token_salt, token_hash, ack_key, created_at_ms) VALUES (?, ?, ?, ?, ?, ?)",
-                        (d["username"], d["device_id"], d["token_salt"], d["token_hash"], d.get("ack_key", ""), int(d["created_at_ms"])),
+                        """
+                        INSERT OR IGNORE INTO devices (
+                            username, device_id, token_salt, token_hash,
+                            x25519_pubkey_b64, ed25519_ack_pubkey_b64, device_key_signature_b64,
+                            authorized_by, created_at_ms, revoked_at_ms, revoked_reason
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            d["username"], d["device_id"], d["token_salt"], d["token_hash"],
+                            d["x25519_pubkey_b64"], d["ed25519_ack_pubkey_b64"], d["device_key_signature_b64"],
+                            d.get("authorized_by", "root_key"), int(d["created_at_ms"]),
+                            d.get("revoked_at_ms"), d.get("revoked_reason"),
+                        ),
                     )
                     imp_d += int(cur.rowcount or 0)
                 for tb in payload.get("tombstones", []):
@@ -515,14 +961,14 @@ class SqliteWalQueueStore:
                         (
                             m["message_id"], m["recipient_username"], m["recipient_device_id"],
                             m["sender_username"], m["sender_device_id"],
-                            m["ciphertext_b64"], m["nonce_b64"], m.get("eph_pubkey_b64", ""),
+                            m["ciphertext_b64"], m["nonce_b64"], m["eph_pubkey_b64"],
                             m["ciphertext_sha256"], int(m["payload_bytes"]), int(m["created_at_ms"]),
                             int(m["expires_at_ms"]), int(m.get("lease_until_ms", 0)), int(m.get("delivery_attempts", 0)),
                         ),
                     )
                     imp_m += int(cur.rowcount or 0)
                 self._conn.execute("COMMIT;")
-                return {"devices_imported": imp_d, "messages_imported": imp_m, "tombstones_imported": imp_t}
+                return {"accounts_imported": imp_a, "devices_imported": imp_d, "messages_imported": imp_m, "tombstones_imported": imp_t}
             except Exception:
                 if self._conn.in_transaction:
                     self._conn.execute("ROLLBACK;")
@@ -543,6 +989,8 @@ class SqliteWalQueueStore:
             return {
                 "storage_backend": "sqlite-wal",
                 "journal_mode": str(jm).lower(),
+                "ack_signature_scheme": "ed25519",
+                "ed25519_backend": ED25519_BACKEND,
                 "pending_messages": cnt,
                 "pending_bytes": bts,
                 "max_pending_messages": self._max_pending_messages,

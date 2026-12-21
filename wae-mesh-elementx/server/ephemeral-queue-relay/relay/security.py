@@ -7,13 +7,121 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import os
+import re
 import secrets
+import shutil
+import subprocess
+import tempfile
 import threading
 import time
 from collections import defaultdict, deque
 
+# RFC 8410 ASN.1 DER SubjectPublicKeyInfo prefix for a raw 32-byte Ed25519 public key.
+ED25519_SPKI_PREFIX = bytes.fromhex("302a300506032b6570032100")
 
-def canonical_ack_string(
+# Permanent ASCII username policy: lowercase letters, digits, '.', '_', '-' (3..32 chars),
+# preventing case-folding collisions and Unicode homoglyph impersonation.
+USERNAME_RE = re.compile(r"^[a-z0-9](?:[a-z0-9._-]{1,30}[a-z0-9])?$")
+RESERVED_USERNAMES = frozenset({
+    "admin", "administrator", "root", "system", "support", "security",
+    "waemesh", "wae-mesh", "relay", "postmaster", "abuse", "null", "none",
+})
+
+try:
+    from cryptography.exceptions import InvalidSignature as _CryptoInvalidSignature
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey as _CryptoEd25519PublicKey
+
+    ED25519_BACKEND = "cryptography"
+except ImportError:  # pragma: no cover - exercised when cryptography pip package is absent
+    _CryptoInvalidSignature = Exception  # type: ignore[assignment,misc]
+    _CryptoEd25519PublicKey = None  # type: ignore[assignment,misc]
+    ED25519_BACKEND = "openssl-cli" if shutil.which("openssl") else "unavailable"
+
+
+def normalize_and_validate_username(raw: str) -> tuple[str, bool, str]:
+    """Validate permanent WAE Mesh username (strict ASCII lowercase, no homoglyphs)."""
+    if not isinstance(raw, str):
+        return "", False, "Username must be a string"
+    trimmed = raw.strip()
+    if trimmed != trimmed.lower():
+        return trimmed.lower(), False, "Username must be lowercase ASCII only"
+    if not (3 <= len(trimmed) <= 32):
+        return trimmed, False, "Username must be 3 to 32 characters"
+    if ".." in trimmed:
+        return trimmed, False, "Username cannot contain consecutive dots"
+    if not USERNAME_RE.match(trimmed):
+        return trimmed, False, "Use only a-z, 0-9, '.', '_', '-', starting and ending with a-z or 0-9"
+    if trimmed in RESERVED_USERNAMES:
+        return trimmed, False, "Username is reserved"
+    return trimmed, True, "ok"
+
+
+def decode_fixed_b64(value: str, expected_len: int) -> bytes | None:
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        raw = base64.b64decode(value.encode("ascii"), validate=True)
+    except Exception:
+        return None
+    if len(raw) != expected_len:
+        return None
+    return raw
+
+
+def key_fingerprint_sha256(raw_pubkey: bytes) -> str:
+    return hashlib.sha256(raw_pubkey).hexdigest()
+
+
+def verify_ed25519_raw(pubkey_b64: str, message: bytes, signature_b64: str) -> bool:
+    """Verify an Ed25519 signature using audited cryptography or OpenSSL 3.x CLI."""
+    raw_pub = decode_fixed_b64(pubkey_b64, 32)
+    raw_sig = decode_fixed_b64(signature_b64, 64)
+    if raw_pub is None or raw_sig is None:
+        return False
+
+    if _CryptoEd25519PublicKey is not None:
+        try:
+            key = _CryptoEd25519PublicKey.from_public_bytes(raw_pub)
+            key.verify(raw_sig, message)
+            return True
+        except _CryptoInvalidSignature:
+            return False
+        except Exception:
+            return False
+
+    if ED25519_BACKEND != "openssl-cli":
+        raise RuntimeError("No audited Ed25519 verifier available (install cryptography or OpenSSL 3.x)")
+
+    # Fixed argv invocation (never shell=True) with 0600 temp files.
+    with tempfile.TemporaryDirectory() as tmp:
+        pub_path = os.path.join(tmp, "pub.der")
+        msg_path = os.path.join(tmp, "msg.bin")
+        sig_path = os.path.join(tmp, "sig.bin")
+        for path, payload in (
+            (pub_path, ED25519_SPKI_PREFIX + raw_pub),
+            (msg_path, message),
+            (sig_path, raw_sig),
+        ):
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            try:
+                os.write(fd, payload)
+            finally:
+                os.close(fd)
+        proc = subprocess.run(
+            [
+                "openssl", "pkeyutl", "-verify",
+                "-pubin", "-keyform", "DER", "-inkey", pub_path,
+                "-rawin", "-in", msg_path, "-sigfile", sig_path,
+            ],
+            capture_output=True,
+            timeout=5.0,
+            check=False,
+        )
+        return proc.returncode == 0
+
+
+def canonical_ack_string_v2(
     *,
     message_id: str,
     recipient_username: str,
@@ -21,56 +129,82 @@ def canonical_ack_string(
     ciphertext_sha256: str,
     timestamp_ms: int,
     nonce: str,
-) -> str:
+) -> bytes:
     return (
-        f"WAE_ACK_V1|{message_id}|{recipient_username}|{recipient_device_id}|"
+        f"WAE_ACK_V2|{message_id}|{recipient_username}|{recipient_device_id}|"
         f"{ciphertext_sha256.lower()}|{timestamp_ms}|{nonce}"
-    )
+    ).encode("utf-8")
 
 
-def sign_ack_hmac(
-    ack_key: str,
+def canonical_device_binding_v2(
     *,
-    message_id: str,
-    recipient_username: str,
-    recipient_device_id: str,
-    ciphertext_sha256: str,
+    username: str,
+    device_id: str,
+    x25519_pubkey_b64: str,
+    ed25519_ack_pubkey_b64: str,
+) -> bytes:
+    return (
+        f"WAE_DEVICE_V2|{username}|{device_id}|{x25519_pubkey_b64}|{ed25519_ack_pubkey_b64}"
+    ).encode("utf-8")
+
+
+def canonical_revocation_v2(
+    *,
+    username: str,
+    device_id: str,
+    reason: str,
     timestamp_ms: int,
     nonce: str,
-) -> str:
-    msg = canonical_ack_string(
-        message_id=message_id,
-        recipient_username=recipient_username,
-        recipient_device_id=recipient_device_id,
-        ciphertext_sha256=ciphertext_sha256,
-        timestamp_ms=timestamp_ms,
-        nonce=nonce,
+) -> bytes:
+    return (
+        f"WAE_REVOKE_V2|{username}|{device_id}|{reason}|{timestamp_ms}|{nonce}"
     ).encode("utf-8")
-    mac = hmac.new(ack_key.encode("utf-8"), msg, hashlib.sha256).digest()
-    return base64.b64encode(mac).decode("ascii")
 
 
-def verify_ack_hmac(
-    ack_key: str,
+def canonical_replica_mac_v1(
+    *,
+    method: str,
+    path: str,
+    timestamp_ms: int,
+    nonce: str,
+    body_sha256: str,
+) -> bytes:
+    return (
+        f"WAE_REPLICA_V1|{method.upper()}|{path}|{timestamp_ms}|{nonce}|{body_sha256.lower()}"
+    ).encode("utf-8")
+
+
+def sign_replica_request(
+    secret: str,
+    *,
+    method: str,
+    path: str,
+    timestamp_ms: int,
+    nonce: str,
+    body_bytes: bytes,
+) -> str:
+    body_sha = hashlib.sha256(body_bytes).hexdigest()
+    msg = canonical_replica_mac_v1(
+        method=method, path=path, timestamp_ms=timestamp_ms, nonce=nonce, body_sha256=body_sha
+    )
+    digest = hmac.new(secret.encode("utf-8"), msg, hashlib.sha256).digest()
+    return base64.b64encode(digest).decode("ascii")
+
+
+def verify_replica_request(
+    secret: str,
     signature_b64: str,
     *,
-    message_id: str,
-    recipient_username: str,
-    recipient_device_id: str,
-    ciphertext_sha256: str,
+    method: str,
+    path: str,
     timestamp_ms: int,
     nonce: str,
+    body_bytes: bytes,
 ) -> bool:
-    if not ack_key or not signature_b64 or not nonce:
+    if not secret or len(secret) < 16 or not signature_b64 or not nonce:
         return False
-    expected = sign_ack_hmac(
-        ack_key,
-        message_id=message_id,
-        recipient_username=recipient_username,
-        recipient_device_id=recipient_device_id,
-        ciphertext_sha256=ciphertext_sha256,
-        timestamp_ms=timestamp_ms,
-        nonce=nonce,
+    expected = sign_replica_request(
+        secret, method=method, path=path, timestamp_ms=timestamp_ms, nonce=nonce, body_bytes=body_bytes
     )
     return hmac.compare_digest(expected, signature_b64)
 
@@ -104,6 +238,32 @@ def solve_pow(challenge: str, difficulty_bits: int) -> str:
         if verify_pow(challenge, cand, difficulty_bits):
             return cand
         i += 1
+
+
+class EphemeralNonceCache:
+    """In-memory TTL replay cache for replica request nonces."""
+
+    def __init__(self, ttl_seconds: int = 120, max_entries: int = 16384) -> None:
+        self._ttl_ms = ttl_seconds * 1000
+        self._max = max_entries
+        self._lock = threading.Lock()
+        self._seen: dict[str, int] = {}
+
+    def check_and_record(self, nonce: str) -> bool:
+        if not nonce or len(nonce) > 128:
+            return False
+        now = int(time.time() * 1000)
+        with self._lock:
+            if len(self._seen) >= self._max:
+                expired = [k for k, v in self._seen.items() if v < now]
+                for k in expired:
+                    del self._seen[k]
+                if len(self._seen) >= self._max:
+                    return False
+            if nonce in self._seen and self._seen[nonce] >= now:
+                return False
+            self._seen[nonce] = now + self._ttl_ms
+            return True
 
 
 class EphemeralChallengeStore:

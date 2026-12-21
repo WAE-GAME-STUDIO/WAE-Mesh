@@ -5,31 +5,63 @@
 from __future__ import annotations
 
 import json
+import secrets
+import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from typing import Any
 
+from .security import sign_replica_request
+
 
 class RelayReplicator:
-    """Best-effort synchronous HTTP replicator to standby relays on independent hosts."""
+    """Authenticated HMAC-signed HTTPS replicator to standby relays on independent hosts."""
 
-    def __init__(self, replica_urls: tuple[str, ...], timeout_seconds: float = 3.0) -> None:
-        self._replicas = tuple(u.rstrip("/") for u in replica_urls if u.strip())
+    def __init__(
+        self,
+        replica_urls: tuple[str, ...],
+        *,
+        replica_secret: str = "",
+        timeout_seconds: float = 3.0,
+        allow_insecure_http: bool = False,
+    ) -> None:
+        cleaned: list[str] = []
+        for raw in replica_urls:
+            url = raw.strip().rstrip("/")
+            if not url:
+                continue
+            scheme = urllib.parse.urlsplit(url).scheme.lower()
+            if scheme != "https" and not (allow_insecure_http and scheme == "http"):
+                raise ValueError(f"Replica URL must use https:// (got {url})")
+            cleaned.append(url)
+        if cleaned and len(replica_secret) < 16:
+            raise ValueError("replica_secret (>=16 chars) is required when replica_urls are configured")
+        self._replicas = tuple(cleaned)
+        self._secret = replica_secret
         self._timeout = timeout_seconds
 
     @property
     def enabled(self) -> bool:
-        return bool(self._replicas)
+        return bool(self._replicas and self._secret)
 
     def replicate_post(self, path: str, body: dict[str, Any], bearer: str | None = None) -> int:
-        if not self._replicas:
+        if not self.enabled:
             return 0
         payload = json.dumps(body, separators=(",", ":")).encode("utf-8")
         acks = 0
         for base_url in self._replicas:
+            ts = int(time.time() * 1000)
+            nonce = secrets.token_hex(16)
+            sig = sign_replica_request(
+                self._secret, method="POST", path=path, timestamp_ms=ts, nonce=nonce, body_bytes=payload
+            )
             headers = {
                 "Content-Type": "application/json",
                 "X-WAE-Replica": "1",
+                "X-WAE-Replica-Timestamp-Ms": str(ts),
+                "X-WAE-Replica-Nonce": nonce,
+                "X-WAE-Replica-Signature": sig,
             }
             if bearer:
                 headers["Authorization"] = f"Bearer {bearer}"

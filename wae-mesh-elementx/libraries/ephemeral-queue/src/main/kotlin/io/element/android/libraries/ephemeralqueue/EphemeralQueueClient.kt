@@ -28,6 +28,7 @@ class EphemeralQueueClient(
     private val config: EphemeralQueueConfig,
     private val cipher: MessageCipher,
     private val localSink: DurableLocalMessageSink,
+    private val trustStore: VerifiedKeyTrustStore? = null,
     private val httpClient: OkHttpClient = OkHttpClient(),
     private val json: Json = Json { ignoreUnknownKeys = true },
 ) {
@@ -49,24 +50,144 @@ class EphemeralQueueClient(
         }
     }
 
-    suspend fun registerDevice(): Result<RegisterDeviceResponse> = runCatching {
+    suspend fun checkUsernameAvailability(username: String): Result<UsernameCheckResponse> = runCatching {
+        executeWithFailover { baseUrl ->
+            val url = "$baseUrl/v1/identities/check".toHttpUrl().newBuilder()
+                .addQueryParameter("username", username)
+                .build()
+            executeRequest(Request.Builder().url(url).get().build()) { raw ->
+                json.decodeFromString<UsernameCheckResponse>(raw)
+            }
+        }
+    }
+
+    suspend fun registerIdentity(
+        rootEd25519KeyPair: Ed25519KeyPairBytes,
+        x25519PubKeyB64: String,
+        ed25519AckPubKeyB64: String,
+        recoveryCodeB64: String,
+    ): Result<RegisterIdentityResponse> = runCatching {
+        val validUser = EphemeralQueueSecurity.validateUsername(config.username).getOrThrow()
         val challenge = fetchChallenge().getOrThrow()
         val powNonce = if (challenge.difficultyBits > 0) {
             withContext(Dispatchers.Default) { EphemeralQueueSecurity.solvePow(challenge.challenge, challenge.difficultyBits) }
         } else {
             ""
         }
+        val sig = EphemeralQueueSecurity.signDeviceBinding(
+            rootEd25519KeyPair.privateKey, validUser, config.deviceId, x25519PubKeyB64, ed25519AckPubKeyB64,
+        )
+        val body = RegisterIdentityRequest(
+            username = validUser,
+            identityEd25519PubKeyB64 = Base64.getEncoder().encodeToString(rootEd25519KeyPair.publicKey),
+            recoveryCommitmentSha256 = EphemeralQueueSecurity.recoveryCommitmentSha256(validUser, recoveryCodeB64),
+            deviceId = config.deviceId,
+            authToken = config.deviceAuthToken,
+            x25519PubKeyB64 = x25519PubKeyB64,
+            ed25519AckPubKeyB64 = ed25519AckPubKeyB64,
+            deviceKeySignatureB64 = sig,
+            powChallenge = if (challenge.difficultyBits > 0) challenge.challenge else "",
+            powNonce = powNonce,
+        )
+        executeWithFailover { baseUrl ->
+            postJson("$baseUrl/v1/identities/register", json.encodeToString(body), includeAuth = false) { raw ->
+                json.decodeFromString<RegisterIdentityResponse>(raw)
+            }
+        }
+    }
+
+    suspend fun registerDevice(
+        rootEd25519PrivateKey: ByteArray,
+        x25519PubKeyB64: String,
+        ed25519AckPubKeyB64: String,
+    ): Result<RegisterDeviceResponse> = runCatching {
+        val challenge = fetchChallenge().getOrThrow()
+        val powNonce = if (challenge.difficultyBits > 0) {
+            withContext(Dispatchers.Default) { EphemeralQueueSecurity.solvePow(challenge.challenge, challenge.difficultyBits) }
+        } else {
+            ""
+        }
+        val sig = EphemeralQueueSecurity.signDeviceBinding(
+            rootEd25519PrivateKey, config.username, config.deviceId, x25519PubKeyB64, ed25519AckPubKeyB64,
+        )
         val body = RegisterDeviceRequest(
             username = config.username,
             deviceId = config.deviceId,
             authToken = config.deviceAuthToken,
-            ackKey = config.ackKey,
+            x25519PubKeyB64 = x25519PubKeyB64,
+            ed25519AckPubKeyB64 = ed25519AckPubKeyB64,
+            deviceKeySignatureB64 = sig,
             powChallenge = if (challenge.difficultyBits > 0) challenge.challenge else "",
             powNonce = powNonce,
         )
         executeWithFailover { baseUrl ->
             postJson("$baseUrl/v1/devices/register", json.encodeToString(body), includeAuth = false) { raw ->
                 json.decodeFromString<RegisterDeviceResponse>(raw)
+            }
+        }
+    }
+
+    suspend fun fetchVerifiedKeyBundle(username: String): Result<List<DeviceKeyRecord>> = runCatching {
+        val store = trustStore ?: throw SecurityException("VerifiedKeyTrustStore is required before fetching peer keys")
+        val bundle = executeWithFailover { baseUrl ->
+            executeRequest(Request.Builder().url("$baseUrl/v1/keys/${username.trim().lowercase()}").get().build()) { raw ->
+                json.decodeFromString<PublicKeyBundleResponse>(raw)
+            }
+        }
+        store.verifyBundle(bundle).getOrThrow()
+    }
+
+    suspend fun revokeDevice(
+        rootEd25519PrivateKey: ByteArray,
+        targetDeviceId: String,
+        reason: String = "user_revoked",
+    ): Result<RevokeDeviceResponse> = runCatching {
+        val ts = config.ackClockProvider()
+        val nonce = EphemeralQueueSecurity.randomNonceHex(16)
+        val sig = EphemeralQueueSecurity.signRevocation(rootEd25519PrivateKey, config.username, targetDeviceId, reason, ts, nonce)
+        val body = RevokeDeviceRequest(config.username, targetDeviceId, reason, ts, nonce, sig)
+        executeWithFailover { baseUrl ->
+            postJson("$baseUrl/v1/devices/revoke", json.encodeToString(body), includeAuth = false) { raw ->
+                json.decodeFromString<RevokeDeviceResponse>(raw)
+            }
+        }
+    }
+
+    suspend fun recoverAccount(
+        currentRecoveryCodeB64: String,
+        newRecoveryCodeB64: String,
+        newDeviceId: String,
+        newAuthToken: String,
+        newX25519PubKeyB64: String,
+        newEd25519AckPubKeyB64: String,
+        revokeDeviceIds: List<String> = emptyList(),
+        optionalRootPrivateKey: ByteArray? = null,
+    ): Result<RecoverIdentityResponse> = runCatching {
+        val challenge = fetchChallenge().getOrThrow()
+        val powNonce = if (challenge.difficultyBits > 0) {
+            withContext(Dispatchers.Default) { EphemeralQueueSecurity.solvePow(challenge.challenge, challenge.difficultyBits) }
+        } else {
+            ""
+        }
+        val sig = optionalRootPrivateKey?.let {
+            EphemeralQueueSecurity.signDeviceBinding(it, config.username, newDeviceId, newX25519PubKeyB64, newEd25519AckPubKeyB64)
+        }.orEmpty()
+        val body = RecoverIdentityRequest(
+            username = config.username,
+            recoveryCommitmentSha256 = EphemeralQueueSecurity.recoveryCommitmentSha256(config.username, currentRecoveryCodeB64),
+            newRecoveryCommitmentSha256 = EphemeralQueueSecurity.recoveryCommitmentSha256(config.username, newRecoveryCodeB64),
+            newDeviceId = newDeviceId,
+            newAuthToken = newAuthToken,
+            newX25519PubKeyB64 = newX25519PubKeyB64,
+            newEd25519AckPubKeyB64 = newEd25519AckPubKeyB64,
+            deviceKeySignatureB64 = sig,
+            revokeDeviceIds = revokeDeviceIds,
+            powChallenge = if (challenge.difficultyBits > 0) challenge.challenge else "",
+            powNonce = powNonce,
+        )
+        executeWithFailover { baseUrl ->
+            postJson("$baseUrl/v1/identities/recover", json.encodeToString(body), includeAuth = false) { raw ->
+                json.decodeFromString<RecoverIdentityResponse>(raw)
             }
         }
     }
@@ -84,6 +205,7 @@ class EphemeralQueueClient(
         var minReplicaAcks = Int.MAX_VALUE
         for (targetDevice in recipientDeviceIds) {
             val encrypted = cipher.encrypt(recipientUsername, targetDevice, plaintext)
+            require(encrypted.ephPubKey.size == 32) { "Ephemeral X25519 public key must be 32 bytes" }
             val body = EnqueueMessageRequest(
                 messageId = messageId,
                 senderUsername = config.username,
@@ -92,7 +214,7 @@ class EphemeralQueueClient(
                 recipientDeviceIds = listOf(targetDevice),
                 ciphertextB64 = encoder.encodeToString(encrypted.ciphertext),
                 nonceB64 = encoder.encodeToString(encrypted.nonce),
-                ephPubKeyB64 = if (encrypted.ephPubKey.isNotEmpty()) encoder.encodeToString(encrypted.ephPubKey) else "",
+                ephPubKeyB64 = encoder.encodeToString(encrypted.ephPubKey),
                 ttlSeconds = ttlSeconds,
             )
             val resp = executeWithFailover { baseUrl ->
@@ -133,7 +255,7 @@ class EphemeralQueueClient(
                     continue
                 }
                 val nonce = decoder.decode(env.nonceB64)
-                val ephKey = if (env.ephPubKeyB64.isNotEmpty()) decoder.decode(env.ephPubKeyB64) else ByteArray(0)
+                val ephKey = decoder.decode(env.ephPubKeyB64)
                 val plaintext = cipher.decrypt(env, ciphertext, nonce, ephKey)
                 val saved = localSink.persistDurably(
                     DecryptedIncomingMessage(env.messageId, env.senderUsername, env.senderDeviceId, plaintext, env.createdAtMs)
@@ -147,7 +269,9 @@ class EphemeralQueueClient(
                 onStatusChange(env.messageId, EphemeralDeliveryStatus.PERSISTED_LOCALLY)
                 val ts = config.ackClockProvider()
                 val nc = EphemeralQueueSecurity.randomNonceHex(16)
-                val sig = EphemeralQueueSecurity.signAckHmac(config.ackKey, env.messageId, config.username, config.deviceId, computedSha, ts, nc)
+                val sig = EphemeralQueueSecurity.signAckEd25519(
+                    config.ed25519AckPrivateKey, env.messageId, config.username, config.deviceId, computedSha, ts, nc,
+                )
                 val ackBody = AckMessageRequest(env.messageId, config.username, config.deviceId, computedSha, sig, ts, nc)
                 val ackResp = executeWithFailover { baseUrl ->
                     postJson("$baseUrl/v1/messages/ack", json.encodeToString(ackBody), includeAuth = true) { resp ->

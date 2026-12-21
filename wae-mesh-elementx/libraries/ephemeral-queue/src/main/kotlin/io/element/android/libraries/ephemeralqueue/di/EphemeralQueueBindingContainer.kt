@@ -14,8 +14,10 @@ import dev.zacsweers.metro.ContributesTo
 import dev.zacsweers.metro.Provides
 import dev.zacsweers.metro.SingleIn
 import io.element.android.libraries.di.annotations.ApplicationContext
+import io.element.android.libraries.ephemeralqueue.EncryptedFileVerifiedKeyTrustStore
 import io.element.android.libraries.ephemeralqueue.EphemeralQueueSettingsStore
 import io.element.android.libraries.ephemeralqueue.SqlCipherEphemeralQueueStore
+import io.element.android.libraries.ephemeralqueue.VerifiedKeyTrustStore
 
 @BindingContainer
 @ContributesTo(AppScope::class)
@@ -27,4 +29,8 @@ object EphemeralQueueBindingContainer {
     @Provides @SingleIn(AppScope::class)
     fun providesEphemeralQueueSettingsStore(@ApplicationContext context: Context): EphemeralQueueSettingsStore =
         EphemeralQueueSettingsStore(context)
+
+    @Provides @SingleIn(AppScope::class)
+    fun providesVerifiedKeyTrustStore(@ApplicationContext context: Context): VerifiedKeyTrustStore =
+        EncryptedFileVerifiedKeyTrustStore(context)
 }

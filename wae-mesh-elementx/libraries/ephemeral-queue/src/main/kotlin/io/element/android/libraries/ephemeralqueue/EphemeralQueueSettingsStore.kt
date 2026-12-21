@@ -24,7 +24,8 @@ data class EphemeralQueueSettings(
     val username: String = "",
     val deviceId: String = "",
     val deviceAuthToken: String = "",
-    val ackKey: String = "",
+    val ownEd25519AckPrivateKeyB64: String = "",
+    val ownEd25519AckPublicKeyB64: String = "",
     val ownX25519PrivateKeyB64: String = "",
     val ownX25519PublicKeyB64: String = "",
     val peerPublicKeysB64: Map<String, String> = emptyMap(),
@@ -32,7 +33,8 @@ data class EphemeralQueueSettings(
     fun isReadyForLiveTransport(): Boolean = enabled && relayBaseUrls.isNotEmpty() &&
         relayBaseUrls.all { it.trim().startsWith("https://", ignoreCase = true) } &&
         username.isNotBlank() && deviceId.isNotBlank() &&
-        deviceAuthToken.length >= 16 && ackKey.length >= 16 &&
+        deviceAuthToken.length >= 16 &&
+        ownEd25519AckPrivateKeyB64.isNotBlank() && ownEd25519AckPublicKeyB64.isNotBlank() &&
         ownX25519PrivateKeyB64.isNotBlank() && ownX25519PublicKeyB64.isNotBlank()
 
     fun toPeerKeyDirectory(): DevicePublicKeyDirectory {

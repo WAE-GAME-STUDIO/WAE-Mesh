@@ -25,18 +25,23 @@ class RelayConfig:
     default_lease_seconds: int = 60
     sweep_interval_seconds: int = 30
     admin_token: str = ""
+    # Authenticated relay-to-relay replication (never trust header alone!)
     replica_urls: tuple[str, ...] = field(default_factory=tuple)
+    replica_secret: str = ""
     replica_timeout_seconds: float = 3.0
+    replica_max_skew_seconds: int = 60
+    allow_insecure_replica_http: bool = False
     suppress_request_logs: bool = True
-    # Production security hardening
+    # TLS & anti-abuse
     tls_cert_path: str = ""
     tls_key_path: str = ""
-    require_signed_ack: bool = True
     ack_max_skew_seconds: int = 300
-    pow_difficulty_bits: int = 0
+    pow_difficulty_bits: int = 12
     pow_challenge_ttl_seconds: int = 120
     rate_limit_requests_per_min: int = 600
-    register_rate_limit_per_min: int = 60
+    register_rate_limit_per_min: int = 30
+    identity_check_rate_limit_per_min: int = 60
+    recovery_rate_limit_per_min: int = 5
 
     @classmethod
     def from_env(cls) -> "RelayConfig":
@@ -57,14 +62,18 @@ class RelayConfig:
             sweep_interval_seconds=int(os.getenv("WAE_RELAY_SWEEP_INTERVAL_S", str(cls.sweep_interval_seconds))),
             admin_token=os.getenv("WAE_RELAY_ADMIN_TOKEN", ""),
             replica_urls=replicas,
+            replica_secret=os.getenv("WAE_RELAY_REPLICA_SECRET", ""),
             replica_timeout_seconds=float(os.getenv("WAE_RELAY_REPLICA_TIMEOUT_S", "3.0")),
+            replica_max_skew_seconds=int(os.getenv("WAE_RELAY_REPLICA_MAX_SKEW_S", "60")),
+            allow_insecure_replica_http=os.getenv("WAE_RELAY_ALLOW_INSECURE_REPLICA_HTTP", "false").lower() == "true",
             suppress_request_logs=os.getenv("WAE_RELAY_SUPPRESS_REQUEST_LOGS", "true").lower() == "true",
             tls_cert_path=os.getenv("WAE_RELAY_TLS_CERT", ""),
             tls_key_path=os.getenv("WAE_RELAY_TLS_KEY", ""),
-            require_signed_ack=os.getenv("WAE_RELAY_REQUIRE_SIGNED_ACK", "true").lower() == "true",
             ack_max_skew_seconds=int(os.getenv("WAE_RELAY_ACK_MAX_SKEW_S", str(cls.ack_max_skew_seconds))),
             pow_difficulty_bits=int(os.getenv("WAE_RELAY_POW_BITS", str(cls.pow_difficulty_bits))),
             pow_challenge_ttl_seconds=int(os.getenv("WAE_RELAY_POW_TTL_S", str(cls.pow_challenge_ttl_seconds))),
             rate_limit_requests_per_min=int(os.getenv("WAE_RELAY_RATE_LIMIT_RPM", str(cls.rate_limit_requests_per_min))),
             register_rate_limit_per_min=int(os.getenv("WAE_RELAY_REGISTER_RPM", str(cls.register_rate_limit_per_min))),
+            identity_check_rate_limit_per_min=int(os.getenv("WAE_RELAY_ID_CHECK_RPM", str(cls.identity_check_rate_limit_per_min))),
+            recovery_rate_limit_per_min=int(os.getenv("WAE_RELAY_RECOVERY_RPM", str(cls.recovery_rate_limit_per_min))),
         )
