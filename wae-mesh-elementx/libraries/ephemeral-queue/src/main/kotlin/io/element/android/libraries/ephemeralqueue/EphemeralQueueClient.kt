@@ -20,7 +20,11 @@ import java.io.IOException
 import java.util.Base64
 import java.util.UUID
 
-class RelayHttpException(val statusCode: Int, val responseBody: String) : IOException("Relay HTTP $statusCode: $responseBody") {
+class RelayHttpException(
+    val statusCode: Int,
+    val responseBody: String,
+    val retryAfterSeconds: Int? = null,
+) : IOException("Relay HTTP $statusCode: $responseBody") {
     val isRetryable: Boolean get() = statusCode == 429 || statusCode in 500..599
 }
 
@@ -292,6 +296,211 @@ class EphemeralQueueClient(
         DeliveryCycleReport(fetched.messages.size, persisted, acknowledged, failed)
     }
 
+    suspend fun blockUser(blockedUsername: String): Result<BlockActionResponse> = runCatching {
+        val target = blockedUsername.trim().lowercase()
+        require(target.isNotEmpty() && target != config.username) { "Valid blockedUsername required" }
+        val payload = json.encodeToString(BlockUserRequest(target))
+        executeWithFailover { baseUrl ->
+            executeRequest(authorizedSafetyBuilder("$baseUrl/v1/safety/blocks").post(payload.toRequestBody(jsonMediaType)).build()) { raw ->
+                json.decodeFromString<BlockActionResponse>(raw)
+            }
+        }
+    }
+
+    suspend fun unblockUser(blockedUsername: String): Result<BlockActionResponse> = runCatching {
+        val target = blockedUsername.trim().lowercase()
+        require(target.isNotEmpty()) { "Valid blockedUsername required" }
+        executeWithFailover { baseUrl ->
+            executeRequest(authorizedSafetyBuilder("$baseUrl/v1/safety/blocks/$target").delete().build()) { raw ->
+                json.decodeFromString<BlockActionResponse>(raw)
+            }
+        }
+    }
+
+    suspend fun listBlocks(): Result<BlockListResponse> = runCatching {
+        executeWithFailover { baseUrl ->
+            executeRequest(authorizedSafetyBuilder("$baseUrl/v1/safety/blocks").get().build()) { raw ->
+                json.decodeFromString<BlockListResponse>(raw)
+            }
+        }
+    }
+
+    suspend fun getSafetyPolicy(): Result<SafetyPolicyResponse> = runCatching {
+        executeWithFailover { baseUrl ->
+            executeRequest(authorizedSafetyBuilder("$baseUrl/v1/safety/policy").get().build()) { raw ->
+                json.decodeFromString<SafetyPolicyResponse>(raw)
+            }
+        }
+    }
+
+    suspend fun updateSafetyPolicy(
+        contactPolicy: String,
+        allowUnknownSenders: Boolean,
+        allowInvitations: Boolean,
+    ): Result<SafetyPolicyResponse> = runCatching {
+        val normalized = contactPolicy.trim().lowercase()
+        require(normalized in setOf("everyone", "contacts_only", "nobody")) { "Invalid contactPolicy: $contactPolicy" }
+        val payload = json.encodeToString(UpdateSafetyPolicyRequest(normalized, allowUnknownSenders, allowInvitations))
+        executeWithFailover { baseUrl ->
+            executeRequest(authorizedSafetyBuilder("$baseUrl/v1/safety/policy").put(payload.toRequestBody(jsonMediaType)).build()) { raw ->
+                json.decodeFromString<SafetyPolicyResponse>(raw)
+            }
+        }
+    }
+
+    suspend fun setPeerPermission(peerUsername: String, permission: String): Result<PeerPermissionResponse> = runCatching {
+        val peer = peerUsername.trim().lowercase()
+        val perm = permission.trim().lowercase()
+        require(peer.isNotEmpty() && perm in setOf("allow", "block", "contact_only")) { "Invalid peer permission" }
+        val payload = json.encodeToString(SetPeerPermissionRequest(peer, perm))
+        executeWithFailover { baseUrl ->
+            executeRequest(authorizedSafetyBuilder("$baseUrl/v1/safety/permissions").post(payload.toRequestBody(jsonMediaType)).build()) { raw ->
+                json.decodeFromString<PeerPermissionResponse>(raw)
+            }
+        }
+    }
+
+    suspend fun sendContactRequest(recipientUsername: String): Result<ContactRequestResponse> = runCatching {
+        val recipient = recipientUsername.trim().lowercase()
+        require(recipient.isNotEmpty() && recipient != config.username) { "Valid recipientUsername required" }
+        val payload = json.encodeToString(ContactRequestPayload(recipient))
+        executeWithFailover { baseUrl ->
+            executeRequest(authorizedSafetyBuilder("$baseUrl/v1/safety/contact-requests").post(payload.toRequestBody(jsonMediaType)).build()) { raw ->
+                json.decodeFromString<ContactRequestResponse>(raw)
+            }
+        }
+    }
+
+    suspend fun submitReport(
+        reportedUsername: String,
+        category: String,
+        reportedDeviceId: String = "",
+        summaryNote: String = "",
+        userEvidenceText: String? = null,
+        evidenceConsentConfirmed: Boolean = false,
+    ): Result<SubmitReportResponse> = runCatching {
+        val target = reportedUsername.trim().lowercase()
+        val cat = category.trim().lowercase()
+        require(target.isNotEmpty() && target != config.username) { "Valid reportedUsername required" }
+        require(cat in ValidAbuseReportCategories.ALL) { "Unsupported report category: $category" }
+        // Never upload user-selected message evidence without explicit user confirmation.
+        if (!userEvidenceText.isNullOrEmpty() && !evidenceConsentConfirmed) {
+            throw IllegalArgumentException("Explicit evidenceConsentConfirmed=true is required to attach selected message evidence")
+        }
+        val payload = json.encodeToString(
+            SubmitReportRequest(
+                reportedUsername = target,
+                category = cat,
+                reportedDeviceId = reportedDeviceId.trim(),
+                summaryNote = summaryNote.trim(),
+                userEvidenceText = userEvidenceText,
+                evidenceConsentConfirmed = evidenceConsentConfirmed,
+            )
+        )
+        executeWithFailover { baseUrl ->
+            executeRequest(authorizedSafetyBuilder("$baseUrl/v1/safety/reports").post(payload.toRequestBody(jsonMediaType)).build()) { raw ->
+                json.decodeFromString<SubmitReportResponse>(raw)
+            }
+        }
+    }
+
+    suspend fun getOwnReportStatus(reportId: String): Result<OwnReportStatusResponse> = runCatching {
+        val id = reportId.trim()
+        require(id.isNotEmpty()) { "reportId required" }
+        executeWithFailover { baseUrl ->
+            executeRequest(authorizedSafetyBuilder("$baseUrl/v1/safety/reports/$id").get().build()) { raw ->
+                json.decodeFromString<OwnReportStatusResponse>(raw)
+            }
+        }
+    }
+
+    suspend fun getRestrictionStatus(): Result<EnforcementStateResponse> = runCatching {
+        executeWithFailover { baseUrl ->
+            executeRequest(authorizedSafetyBuilder("$baseUrl/v1/safety/restrictions").get().build()) { raw ->
+                json.decodeFromString<EnforcementStateResponse>(raw)
+            }
+        }
+    }
+
+    /** Convenience alias for refreshing local account permissions after an unlock or expiry. */
+    suspend fun refreshAccountPermissions(): Result<EnforcementStateResponse> = getRestrictionStatus()
+
+    suspend fun submitAppeal(
+        message: String,
+        userEvidenceText: String? = null,
+        evidenceConsentConfirmed: Boolean = false,
+    ): Result<SubmitAppealResponse> = runCatching {
+        val clean = message.trim()
+        require(clean.isNotEmpty()) { "Appeal message required" }
+        if (!userEvidenceText.isNullOrEmpty() && !evidenceConsentConfirmed) {
+            throw IllegalArgumentException("Explicit evidenceConsentConfirmed=true is required to attach appeal evidence")
+        }
+        val payload = json.encodeToString(
+            SubmitAppealRequest(
+                message = clean,
+                userEvidenceText = userEvidenceText,
+                evidenceConsentConfirmed = evidenceConsentConfirmed,
+            )
+        )
+        executeWithFailover { baseUrl ->
+            executeRequest(authorizedSafetyBuilder("$baseUrl/v1/safety/appeals").post(payload.toRequestBody(jsonMediaType)).build()) { raw ->
+                json.decodeFromString<SubmitAppealResponse>(raw)
+            }
+        }
+    }
+
+    suspend fun listOwnAppeals(): Result<AppealListResponse> = runCatching {
+        executeWithFailover { baseUrl ->
+            executeRequest(authorizedSafetyBuilder("$baseUrl/v1/safety/appeals").get().build()) { raw ->
+                json.decodeFromString<AppealListResponse>(raw)
+            }
+        }
+    }
+
+    suspend fun getAppealStatus(appealId: String): Result<SubmitAppealResponse> = runCatching {
+        val id = appealId.trim()
+        require(id.isNotEmpty()) { "appealId required" }
+        executeWithFailover { baseUrl ->
+            executeRequest(authorizedSafetyBuilder("$baseUrl/v1/safety/appeals/$id").get().build()) { raw ->
+                json.decodeFromString<SubmitAppealResponse>(raw)
+            }
+        }
+    }
+
+    suspend fun submitAppealInfo(
+        appealId: String,
+        message: String,
+        userEvidenceText: String? = null,
+        evidenceConsentConfirmed: Boolean = false,
+    ): Result<SubmitAppealResponse> = runCatching {
+        val id = appealId.trim()
+        val clean = message.trim()
+        require(id.isNotEmpty()) { "appealId required" }
+        require(clean.isNotEmpty()) { "Additional information message required" }
+        if (!userEvidenceText.isNullOrEmpty() && !evidenceConsentConfirmed) {
+            throw IllegalArgumentException("Explicit evidenceConsentConfirmed=true is required to attach additional evidence")
+        }
+        val payload = json.encodeToString(
+            SubmitAppealInfoRequest(
+                message = clean,
+                userEvidenceText = userEvidenceText,
+                evidenceConsentConfirmed = evidenceConsentConfirmed,
+            )
+        )
+        executeWithFailover { baseUrl ->
+            executeRequest(authorizedSafetyBuilder("$baseUrl/v1/safety/appeals/$id/info").post(payload.toRequestBody(jsonMediaType)).build()) { raw ->
+                json.decodeFromString<SubmitAppealResponse>(raw)
+            }
+        }
+    }
+
+    private fun authorizedSafetyBuilder(url: String): Request.Builder =
+        Request.Builder()
+            .url(url)
+            .header("Authorization", "Bearer ${config.deviceAuthToken}")
+            .header("X-WAE-Username", config.username)
+            .header("X-WAE-Device-Id", config.deviceId)
+
     private suspend fun <T> executeWithFailover(block: suspend (String) -> T): T {
         var lastError: Throwable? = null
         for (rawBase in config.relayBaseUrls) {
@@ -320,7 +529,10 @@ class EphemeralQueueClient(
         withContext(Dispatchers.IO) {
             httpClient.newCall(request).execute().use { response ->
                 val bodyStr = response.body.string()
-                if (!response.isSuccessful) throw RelayHttpException(response.code, bodyStr)
+                if (!response.isSuccessful) {
+                    val retryAfter = response.header("Retry-After")?.trim()?.toIntOrNull()
+                    throw RelayHttpException(response.code, bodyStr, retryAfter)
+                }
                 parser(bodyStr)
             }
         }

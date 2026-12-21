@@ -322,6 +322,7 @@ class SqliteWalQueueStore:
         x25519_pubkey_b64: str,
         ed25519_ack_pubkey_b64: str,
         device_key_signature_b64: str,
+        max_active_devices: int = 5,
     ) -> dict[str, Any]:
         username, valid, reason = normalize_and_validate_username(raw_username)
         if not valid:
@@ -364,6 +365,16 @@ class SqliteWalQueueStore:
                     if not ok:
                         raise ConflictError("Device already registered with different credentials")
                     return {"username": username, "device_id": device_id, "created": False, "authorized_by": "root_key"}
+
+                if max_active_devices > 0:
+                    active_cnt = int(
+                        self._conn.execute(
+                            "SELECT COUNT(*) FROM devices WHERE username=? AND revoked_at_ms IS NULL",
+                            (username,),
+                        ).fetchone()[0]
+                    )
+                    if active_cnt >= max_active_devices:
+                        raise QueueError(f"Active device quota exceeded (max {max_active_devices})", status_code=429)
 
                 tok_salt = secrets.token_hex(16)
                 self._conn.execute(
@@ -426,6 +437,87 @@ class SqliteWalQueueStore:
             "identity_fingerprint_sha256": key_fingerprint_sha256(id_raw),
             "devices": devices,
         }
+
+    def get_account_created_at_ms(self, raw_username: str) -> int | None:
+        username, valid, _ = normalize_and_validate_username(raw_username)
+        if not valid:
+            return None
+        with self._lock:
+            row = self._conn.execute("SELECT created_at_ms FROM accounts WHERE username=?", (username,)).fetchone()
+            return int(row["created_at_ms"]) if row is not None else None
+
+    def list_devices_for_moderation(self, raw_username: str) -> list[dict[str, Any]]:
+        """Return active and revoked device metadata for moderation review (no token hashes or secrets)."""
+        username, valid, _ = normalize_and_validate_username(raw_username)
+        if not valid:
+            return []
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT device_id, authorized_by, created_at_ms, revoked_at_ms, revoked_reason
+                FROM devices
+                WHERE username=?
+                ORDER BY created_at_ms ASC
+                """,
+                (username,),
+            ).fetchall()
+        return [
+            {
+                "device_id": r["device_id"],
+                "authorized_by": r["authorized_by"],
+                "created_at_ms": int(r["created_at_ms"]),
+                "revoked": r["revoked_at_ms"] is not None,
+                "revoked_at_ms": int(r["revoked_at_ms"]) if r["revoked_at_ms"] is not None else None,
+                "revoked_reason": r["revoked_reason"],
+            }
+            for r in rows
+        ]
+
+    def search_accounts(self, query: str = "", *, limit: int = 25) -> list[dict[str, Any]]:
+        """Search registered accounts for moderator review using parameterized LIKE (zero secrets)."""
+        lim = max(1, min(100, int(limit)))
+        clean = query.strip().lower().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        pattern = f"%{clean}%"
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT a.username, a.identity_ed25519_pubkey_b64, a.created_at_ms,
+                       SUM(CASE WHEN d.revoked_at_ms IS NULL AND d.device_id IS NOT NULL THEN 1 ELSE 0 END) AS active_devices,
+                       SUM(CASE WHEN d.revoked_at_ms IS NOT NULL THEN 1 ELSE 0 END) AS revoked_devices
+                FROM accounts a
+                LEFT JOIN devices d ON d.username = a.username
+                WHERE a.username LIKE ? ESCAPE '\\'
+                GROUP BY a.username
+                ORDER BY a.created_at_ms DESC
+                LIMIT ?
+                """,
+                (pattern, lim),
+            ).fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            raw = decode_fixed_b64(r["identity_ed25519_pubkey_b64"], 32) or b""
+            out.append({
+                "username": str(r["username"]),
+                "created_at_ms": int(r["created_at_ms"]),
+                "identity_fingerprint_sha256": key_fingerprint_sha256(raw),
+                "active_devices": int(r["active_devices"] or 0),
+                "revoked_devices": int(r["revoked_devices"] or 0),
+            })
+        return out
+
+    def is_existing_message_id(self, message_id: str, recipient_device_id: str) -> bool:
+        with self._lock:
+            if self._conn.execute(
+                "SELECT 1 FROM queued_messages WHERE message_id=? AND recipient_device_id=?",
+                (message_id, recipient_device_id),
+            ).fetchone() is not None:
+                return True
+            if self._conn.execute(
+                "SELECT 1 FROM ack_tombstones WHERE message_id=? AND recipient_device_id=?",
+                (message_id, recipient_device_id),
+            ).fetchone() is not None:
+                return True
+            return False
 
     def verify_device_token(self, raw_username: str, device_id: str, auth_token: str) -> bool:
         if not auth_token or not device_id:

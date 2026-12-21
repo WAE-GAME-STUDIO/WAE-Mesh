@@ -8,6 +8,9 @@ import os
 from dataclasses import dataclass, field
 
 
+from .abuse_policy import AbusePolicy
+
+
 @dataclass(frozen=True)
 class RelayConfig:
     """Configuration for the hardened WAE Mesh ephemeral encrypted message relay."""
@@ -25,6 +28,10 @@ class RelayConfig:
     default_lease_seconds: int = 60
     sweep_interval_seconds: int = 30
     admin_token: str = ""
+    reviewer_token: str = ""
+    moderator_token: str = ""
+    enforcement_admin_token: str = ""
+    owner_token: str = ""
     # Authenticated relay-to-relay replication (never trust header alone!)
     replica_urls: tuple[str, ...] = field(default_factory=tuple)
     replica_secret: str = ""
@@ -42,6 +49,8 @@ class RelayConfig:
     register_rate_limit_per_min: int = 30
     identity_check_rate_limit_per_min: int = 60
     recovery_rate_limit_per_min: int = 5
+    mod_rate_limit_per_min: int = 120
+    abuse_policy: AbusePolicy | None = None
 
     @classmethod
     def from_env(cls) -> "RelayConfig":
@@ -61,6 +70,10 @@ class RelayConfig:
             default_lease_seconds=int(os.getenv("WAE_RELAY_LEASE_SECONDS", str(cls.default_lease_seconds))),
             sweep_interval_seconds=int(os.getenv("WAE_RELAY_SWEEP_INTERVAL_S", str(cls.sweep_interval_seconds))),
             admin_token=os.getenv("WAE_RELAY_ADMIN_TOKEN", ""),
+            reviewer_token=os.getenv("WAE_RELAY_REVIEWER_TOKEN", ""),
+            moderator_token=os.getenv("WAE_RELAY_MODERATOR_TOKEN", ""),
+            enforcement_admin_token=os.getenv("WAE_RELAY_ENFORCEMENT_ADMIN_TOKEN", ""),
+            owner_token=os.getenv("WAE_RELAY_OWNER_TOKEN", ""),
             replica_urls=replicas,
             replica_secret=os.getenv("WAE_RELAY_REPLICA_SECRET", ""),
             replica_timeout_seconds=float(os.getenv("WAE_RELAY_REPLICA_TIMEOUT_S", "3.0")),
@@ -76,4 +89,6 @@ class RelayConfig:
             register_rate_limit_per_min=int(os.getenv("WAE_RELAY_REGISTER_RPM", str(cls.register_rate_limit_per_min))),
             identity_check_rate_limit_per_min=int(os.getenv("WAE_RELAY_ID_CHECK_RPM", str(cls.identity_check_rate_limit_per_min))),
             recovery_rate_limit_per_min=int(os.getenv("WAE_RELAY_RECOVERY_RPM", str(cls.recovery_rate_limit_per_min))),
+            mod_rate_limit_per_min=int(os.getenv("WAE_RELAY_MOD_RPM", str(cls.mod_rate_limit_per_min))),
+            abuse_policy=AbusePolicy.from_env(),
         )

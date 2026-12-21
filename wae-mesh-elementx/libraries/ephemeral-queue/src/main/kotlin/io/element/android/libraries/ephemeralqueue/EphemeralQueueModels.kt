@@ -221,6 +221,8 @@ data class RelayHealthResponse(
     @SerialName("tls_enabled") val tlsEnabled: Boolean = false,
     @SerialName("signed_ack_required") val signedAckRequired: Boolean = true,
     @SerialName("pow_difficulty_bits") val powDifficultyBits: Int = 0,
+    @SerialName("abuse_engine_enabled") val abuseEngineEnabled: Boolean = false,
+    @SerialName("abuse_policy_version") val abusePolicyVersion: String = "",
 )
 
 enum class EphemeralDeliveryStatus {
