@@ -21,8 +21,10 @@ import io.element.android.libraries.ephemeralqueue.SqlCipherEphemeralQueueStore
 @ContributesTo(AppScope::class)
 object EphemeralQueueBindingContainer {
     @Provides @SingleIn(AppScope::class)
-    fun providesSqlCipherEphemeralQueueStore(@ApplicationContext context: Context) = SqlCipherEphemeralQueueStore(context)
+    fun providesSqlCipherEphemeralQueueStore(@ApplicationContext context: Context): SqlCipherEphemeralQueueStore =
+        SqlCipherEphemeralQueueStore(context)
 
     @Provides @SingleIn(AppScope::class)
-    fun providesEphemeralQueueSettingsStore(@ApplicationContext context: Context) = EphemeralQueueSettingsStore(context)
+    fun providesEphemeralQueueSettingsStore(@ApplicationContext context: Context): EphemeralQueueSettingsStore =
+        EphemeralQueueSettingsStore(context)
 }
